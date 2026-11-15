@@ -164,6 +164,7 @@ To check CI status: `gh run list` or `gh run view <run-id>`.
   - `vulkan/`: Vulkan-specific backend implementation
   - `HelpersImGui.h/cpp`: ImGui integration helpers
   - `HelpersVgf.h/cpp` (built with `LVK_WITH_TENSORS`): `lvk::VgfModel` parses VGF models from memory, e.g. `VulkanApp::loadFile()`, and creates their `VK_ARM_data_graph` pipelines; the neural helpers the samples share: `createTensorWithBuffer()` (a tensor aliasing a new buffer), `getCooperativeMatrixShape()` (a `VK_KHR_cooperative_matrix` tile shape for component types given as `Format_R_I8`/`I32`/`F16`/`F32`), `parseMlp()` (an int8 `MLPQ` network into `lvk::Mlp`), `evaluateMlp()` (an `lvk::Mlp` on the CPU, bit for bit), `getRescaleMultiplier()` (the TOSA `scale32` multiplier and shift of a scale), `TosaGraphBuilder` (SPIR-V of a TOSA integer graph: CONV2D, RESCALE, TABLE, ADD, a whole `Mlp`) and `createDataGraphPipelineFromMlp()`
+- **Tools** (`tools/`): `make_nss_model.py` shape-specializes the shape-agnostic Arm NSS model for another render resolution (e.g. `--render 1920x1080`), rewriting its SPIR-V graph module and then the VGF around it with `vgf_respecialize` (built with `LVK_WITH_TENSORS` on desktop, excluded from `ALL`; the script builds it, standalone if there is no LVK build)
 
 ### Key Design Principles
 1. **Bindless-only**: Utilizes Vulkan 1.3+ dynamic rendering, descriptor indexing, and buffer device address
