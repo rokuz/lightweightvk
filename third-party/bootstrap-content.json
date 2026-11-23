@@ -1,5 +1,20 @@
 [
 {
+    "name": "neural/nss",
+    "source": {
+        "type": "sourcefile",
+        "url": "https://huggingface.co/Arm/neural-super-sampling/resolve/main/scenario/assets/960x540_1920x1080/2_nss-960x540-v1_0_1.vgf"
+    }
+},
+{
+    "name": "neural/nlg",
+    "source": {
+        "type": "sourcefile",
+        "url": "https://huggingface.co/rokuz7/nlg/resolve/main/nlg.bin",
+        "sha1": "4020380a15f97bfa49d09c52dd165be453124849"
+    }
+},
+{
     "name": "bistro/PropTextures",
     "source": {
         "type": "archive",
