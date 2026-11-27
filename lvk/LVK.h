@@ -1540,6 +1540,7 @@ class IContext {
   virtual bool supportsDataGraphARM() const = 0;
   [[nodiscard]] virtual TensorProperties getTensorProperties() const = 0;
   [[nodiscard]] virtual TensorUsageFlags getTensorFormatSupport(Format format, TensorTiling tiling) const = 0;
+  [[nodiscard]] virtual uint64_t getTensorBufferSize(const TensorDesc& desc) const = 0; // for createTensorBufferAliasing()
 
   // the maximum number of views in a multiview render pass, i.e. 1 unless multiview is supported
   [[nodiscard]] virtual uint32_t getMultiviewMaxViewCount() const = 0;
@@ -1617,6 +1618,10 @@ struct ContextConfig {
   bool enableFragmentShadingRate = false;
 
   uint64_t maxStagingBufferSize = 128ull * 1024ull * 1024ull; // a reasonable default
+
+  // the bindless arrays start this large and double when they run out (every growth recreates all pipelines)
+  uint32_t initialMaxTextures = 16;
+  uint32_t initialMaxSamplers = 16;
 };
 
 [[nodiscard]] bool isDepthOrStencilFormat(lvk::Format format);

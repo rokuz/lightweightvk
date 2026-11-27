@@ -28,8 +28,8 @@
  * Layer for Vulkan is used when LightweightVK was configured with `LVK_WITH_ML_EMULATION_LAYER=ON` (run with
  * `--no-ml-emulation` to disable it). `--no-nss` starts with NSS disabled,
  * `--camera-rotate` rotates the camera continuously (temporal stability test; combine with `--screenshot-frame`),
- * `--ao-samples N` sets the number of ambient occlusion rays per pixel (6 by default, 0 disables it), `--timings` also prints
- * the GPU time of every stage to the log.
+ * `--ao-samples N` sets the number of ambient occlusion rays per pixel (4 by default, 1 on Android, 0 disables it), `--timings` also prints
+ * the GPU time of every stage to the log, and every 600 frames that of every NSS pass and layer.
  * `--full-res` starts with the scene rendered at the output resolution and NSS off, which is what NSS is compared
  * against; the "F" key and the render mode combo box switch between the two at run time.
  *
@@ -253,7 +253,8 @@ layout (location=5) in vec4 clipPrev;
 layout (location=6) flat in Material mtl;
 
 layout (location=0) out vec4 out_FragColor;
-layout (location=1) out vec2 out_Motion;
+// vec4: a vec2 output next to ray queries corrupts out_FragColor.rg on Adreno
+layout (location=1) out vec4 out_Motion;
 
 float PCF3(vec3 uvw) {
   float size = 1.0 / textureBindlessSize2D(pc.perFrame.texShadow).x;
@@ -287,7 +288,7 @@ void main() {
   vec4 diffuse = textureBindlessCube(pc.perFrame.texSkyboxIrradiance, pc.perFrame.sampler0, n) * Kd * (vec4(1.0) - f0);
   const float ao = ambientOcclusion(vtx.worldPos, n, pc.tlas, pc.aoSamples, pc.frameId, pc.aoRadius, pc.aoPower);
   out_FragColor = vec4((Ka + diffuse * shadow(vtx.shadowCoords) * ao).rgb, 1.0);
-  out_Motion = motionVector(clipCur, clipPrev);
+  out_Motion = vec4(motionVector(clipCur, clipPrev), 0.0, 0.0);
 };
 )";
 
@@ -528,7 +529,11 @@ enum RenderMode {
 };
 int renderMode_ = RenderMode_HalfResolutionNSS;
 bool rayQuery_ = false;
-int aoSamples_ = 6;
+#if defined(ANDROID)
+int aoSamples_ = 1;
+#else
+int aoSamples_ = 4;
+#endif // ANDROID
 float aoRadius_ = 8.0f;
 float aoPower_ = 1.0f;
 
@@ -871,8 +876,8 @@ std::string expandIncludes(const std::string& text, std::vector<std::string>& in
 // a layer of the network on VK_KHR_cooperative_matrix: a CONV2D (int8 into int32) with the RESCALE after it and the TABLE after
 // that, reading the RESIZE (nearest, 2x) or the CONCAT (of channels) before it straight from the activations they combine; the
 // input zero point is folded into the biases, so the staged int8 input is the A matrices as it is, and the padding outside the
-// input is the zero point itself. A subgroup computes tiles of kTileM pixels by 4 rows of the output from the input rows it staged
-// itself, so no subgroup ever waits for another; bit for bit what the data graph computes
+// input is the zero point itself. A subgroup computes tiles of kTileM pixels by kRows rows of the output from the input rows it
+// staged itself, so no subgroup ever waits for another; bit for bit what the data graph computes
 const char* kNssCooperativeExtensions = R"(
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -884,7 +889,7 @@ const char* kNssCooperativeExtensions = R"(
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 )";
 
-const char* kNssCooperativeCS = R"(
+const char* kNssLayerCS = R"(
 layout (local_size_x = 64) in;
 
 layout(std430, buffer_reference) readonly buffer Words {
@@ -904,18 +909,9 @@ layout(push_constant) uniform constants {
   Words source0;
   Words source1;
   Activations destination;
-  Weights weights; // per tap, B = kPaddedChannels x kPaddedOutputs int8, row-major
+  Weights weights; // per kernel row, B = kRowK x kPaddedOutputs int8, row-major (a direct layer: per tap and channel, kOutputs)
   Params params;   // the folded biases, the multipliers, the shifts (kPaddedOutputs each), then the table
 } pc;
-
-const uint kSpan = (kTileM - 1u) * kStride + kKernelWidth; // the input pixels of a staged row
-const uint kStagedRows = 3u * kStride + kKernelHeight;       // of the 4 output rows of a tile
-const uint kStaged = kStagedRows * kSpan * kPaddedChannels;
-const uint kRowStep = kStride * kSpan * kPaddedChannels; // from the staged rows of an output row to those of the next one
-const uint kMaxSubgroups = 64u / kMinSubgroupSize;
-
-shared int8_t sA[kMaxSubgroups * kStaged];
-shared int sC[kMaxSubgroups * kTileM * kTileN];
 
 // TOSA RESCALE with scale32 and single rounding, (value * multiplier + 2^(shift - 1)) >> shift in 64 bits, saturated to int8
 int rescale(int value, int multiplier, int shift, int zeroPoint) {
@@ -938,8 +934,23 @@ int rescale(int value, int multiplier, int shift, int zeroPoint) {
 
 void storeOutput(uint pixel, uint channel, int acc, int multiplier, int shift) {
   const int q = rescale(acc, multiplier, shift, kOutputZeroPoint);
-  pc.destination.v[pixel * kOutputs + channel] = int8_t(kHasTable ? pc.params.v[kTableAt + uint(q + 128)] : q);
+  // the no-op mask keeps Mali-G925 from faulting
+  pc.destination.v[pixel * kOutputs + channel] = int8_t(kHasTable ? pc.params.v[kTableAt + (uint(q + 128) & 255u)] : q);
 }
+
+)";
+
+const char* kNssCooperativeCS = R"(
+const uint kSpan = (kTileM - 1u) * kStride + kKernelWidth; // the input pixels of a staged row
+const uint kStagedRows = (kRows - 1u) * kStride + kKernelHeight; // of the kRows output rows of a tile
+// a staged pixel has its channels padded to 16 bytes, so the taps of a kernel row are one contiguous row of A, K = kRowK wide;
+// the K padding reaches into the next pixels (and kTileK bytes past the staged rows), and meets the zero rows of B
+const uint kStaged = kStagedRows * kSpan * kStagedChannels + kTileK;
+const uint kRowStep = kStride * kSpan * kStagedChannels; // from the staged rows of an output row to those of the next one
+const uint kMaxSubgroups = 64u / kMinSubgroupSize;
+
+shared int8_t sA[kMaxSubgroups * kStaged];
+shared int sC[kMaxSubgroups * kTileM * kTileN];
 
 // the RESCALE (and the TABLE) of the accumulators of an output row, which C holds, into the output
 void storeOutputs(uint firstPixel, uint ox0, uint n, uint cAt) {
@@ -972,7 +983,7 @@ void main() {
   const uint cAt = gl_SubgroupID * kTileM * kTileN;
   for (uint t = gl_SubgroupID; t < kTilesPerGroup; t += gl_NumSubgroups) {
     const uint tile = gl_WorkGroupID.x * kTilesPerGroup + t;
-    const uint oy0 = tile / tilesPerRow * 4u;
+    const uint oy0 = tile / tilesPerRow * kRows;
     if (oy0 >= kOutputHeight) {
       break;
     }
@@ -993,7 +1004,7 @@ void main() {
         word = c4 < kChannels0 / 4u ? pc.source0.v[source * (kChannels0 / 4u) + c4]
                                     : pc.source1.v[source * (kChannels1 / 4u) + c4 - kChannels0 / 4u];
       }
-      const uint at = stagedAt + pixel * kPaddedChannels + 4u * c4;
+      const uint at = stagedAt + pixel * kStagedChannels + 4u * c4;
       [[unroll]] for (uint b = 0u; b != 4u; b++) {
         sA[at + b] = int8_t(bitfieldExtract(int(word), int(8u * b), 8));
       }
@@ -1001,33 +1012,35 @@ void main() {
     subgroupMemoryBarrierShared();
     subgroupBarrier();
 
-    // 4 output rows at a time, so that a B tile is loaded once for 4 A tiles; the accumulators are 4 variables, since some
-    // drivers are much slower with an array of cooperative matrices
+    // kRows output rows at a time, so that a B tile is loaded once for kRows A tiles; the accumulators are 4 variables, since
+    // some drivers are much slower with an array of cooperative matrices
     [[unroll]] for (uint n = 0u; n != kPaddedOutputs; n += kTileN) {
       coopmat<int, gl_ScopeSubgroup, kTileM, kTileN, gl_MatrixUseAccumulator> c0 = coopmat<int, gl_ScopeSubgroup, kTileM, kTileN, gl_MatrixUseAccumulator>(0);
       coopmat<int, gl_ScopeSubgroup, kTileM, kTileN, gl_MatrixUseAccumulator> c1 = coopmat<int, gl_ScopeSubgroup, kTileM, kTileN, gl_MatrixUseAccumulator>(0);
       coopmat<int, gl_ScopeSubgroup, kTileM, kTileN, gl_MatrixUseAccumulator> c2 = coopmat<int, gl_ScopeSubgroup, kTileM, kTileN, gl_MatrixUseAccumulator>(0);
       coopmat<int, gl_ScopeSubgroup, kTileM, kTileN, gl_MatrixUseAccumulator> c3 = coopmat<int, gl_ScopeSubgroup, kTileM, kTileN, gl_MatrixUseAccumulator>(0);
-      [[unroll]] for (uint tap = 0u; tap != kKernelHeight * kKernelWidth; tap++) {
-        const uint ky = tap / kKernelWidth;
-        const uint kx = tap % kKernelWidth;
-        [[unroll]] for (uint k = 0u; k != kPaddedChannels; k += kTileK) {
+      [[unroll]] for (uint ky = 0u; ky != kKernelHeight; ky++) {
+        [[unroll]] for (uint k = 0u; k != kRowK; k += kTileK) {
           coopmat<int8_t, gl_ScopeSubgroup, kTileK, kTileN, gl_MatrixUseB> b;
-          coopMatLoad(b, pc.weights.v, (tap * kPaddedChannels + k) * kPaddedOutputs + n, kPaddedOutputs, gl_CooperativeMatrixLayoutRowMajor);
-          const uint aAt = stagedAt + (ky * kSpan + kx) * kPaddedChannels + k;
+          coopMatLoad(b, pc.weights.v, (ky * kRowK + k) * kPaddedOutputs + n, kPaddedOutputs, gl_CooperativeMatrixLayoutRowMajor);
+          const uint aAt = stagedAt + ky * kSpan * kStagedChannels + k;
           coopmat<int8_t, gl_ScopeSubgroup, kTileM, kTileK, gl_MatrixUseA> a;
-          coopMatLoad(a, sA, aAt, kStride * kPaddedChannels, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(a, sA, aAt, kStride * kStagedChannels, gl_CooperativeMatrixLayoutRowMajor);
           c0 = coopMatMulAdd(a, b, c0);
-          coopMatLoad(a, sA, aAt + kRowStep, kStride * kPaddedChannels, gl_CooperativeMatrixLayoutRowMajor);
-          c1 = coopMatMulAdd(a, b, c1);
-          coopMatLoad(a, sA, aAt + 2u * kRowStep, kStride * kPaddedChannels, gl_CooperativeMatrixLayoutRowMajor);
-          c2 = coopMatMulAdd(a, b, c2);
-          coopMatLoad(a, sA, aAt + 3u * kRowStep, kStride * kPaddedChannels, gl_CooperativeMatrixLayoutRowMajor);
-          c3 = coopMatMulAdd(a, b, c3);
+          if (kRows > 1u) {
+            coopMatLoad(a, sA, aAt + kRowStep, kStride * kStagedChannels, gl_CooperativeMatrixLayoutRowMajor);
+            c1 = coopMatMulAdd(a, b, c1);
+          }
+          if (kRows > 2u) {
+            coopMatLoad(a, sA, aAt + 2u * kRowStep, kStride * kStagedChannels, gl_CooperativeMatrixLayoutRowMajor);
+            c2 = coopMatMulAdd(a, b, c2);
+            coopMatLoad(a, sA, aAt + 3u * kRowStep, kStride * kStagedChannels, gl_CooperativeMatrixLayoutRowMajor);
+            c3 = coopMatMulAdd(a, b, c3);
+          }
         }
       }
       // a tile at the bottom of the output computes rows past it too, which are left out
-      [[unroll]] for (uint row = 0u; row != 4u; row++) {
+      [[unroll]] for (uint row = 0u; row != kRows; row++) {
         if (oy0 + row >= kOutputHeight) {
           break;
         }
@@ -1047,6 +1060,54 @@ void main() {
         subgroupBarrier();
       }
     }
+  }
+}
+)";
+
+// a layer with too few outputs for the N of a large tile, without cooperative matrices: an invocation per output pixel, all of its
+// outputs; the same arithmetic, so still bit for bit what the data graph computes
+const char* kNssDirectCS = R"(
+const uint kTaps = kKernelHeight * kKernelWidth;
+
+shared int sW[kTaps * kChannels * kOutputs];
+
+void main() {
+  for (uint i = gl_LocalInvocationIndex; i < kTaps * kChannels * kOutputs; i += gl_WorkGroupSize.x) {
+    sW[i] = int(pc.weights.v[i]);
+  }
+  barrier();
+  const uint pixel = gl_GlobalInvocationID.x;
+  if (pixel >= kOutputWidth * kOutputHeight) {
+    return;
+  }
+  const int iy0 = int(pixel / kOutputWidth * kStride) - kPadTop;
+  const int ix0 = int(pixel % kOutputWidth * kStride) - kPadLeft;
+  int acc[kOutputs];
+  [[unroll]] for (uint o = 0u; o != kOutputs; o++) {
+    acc[o] = pc.params.v[o];
+  }
+  [[unroll]] for (uint tap = 0u; tap != kTaps; tap++) {
+    const int iy = iy0 + int(tap / kKernelWidth);
+    const int ix = ix0 + int(tap % kKernelWidth);
+    const bool isInside = iy >= 0 && iy < int(kInputHeight) && ix >= 0 && ix < int(kInputWidth);
+    const uint source = (uint(iy) >> kUpsample) * (kInputWidth >> kUpsample) + (uint(ix) >> kUpsample);
+    [[unroll]] for (uint c4 = 0u; c4 != kChannels / 4u; c4++) {
+      uint word = kInputZeroPointWord;
+      if (isInside) {
+        word = c4 < kChannels0 / 4u ? pc.source0.v[source * (kChannels0 / 4u) + c4]
+                                    : pc.source1.v[source * (kChannels1 / 4u) + c4 - kChannels0 / 4u];
+      }
+      [[unroll]] for (uint b = 0u; b != 4u; b++) {
+        const int x = bitfieldExtract(int(word), int(8u * b), 8);
+        const uint w = (tap * kChannels + 4u * c4 + b) * kOutputs;
+        [[unroll]] for (uint o = 0u; o != kOutputs; o++) {
+          acc[o] += x * sW[w + o];
+        }
+      }
+    }
+  }
+  [[unroll]] for (uint o = 0u; o != kOutputs; o++) {
+    storeOutput(pixel, o, acc[o], pc.params.v[kPaddedOutputs + o], pc.params.v[2u * kPaddedOutputs + o]);
   }
 }
 )";
@@ -1073,6 +1134,7 @@ struct NeuralSuperSampling {
     kFeedbackChannels = 4,
     kJitterPhaseCount = 8 * 2 * 2,
     kCooperativeTilesPerGroup = 4, // of `kNssCooperativeCS`
+    kCooperativeMaxMultiRowTile = 16 * 16, // larger tiles compute one output row, and a layer of too few outputs directly
   };
   static_assert(FFX_NSS_THREAD_GROUP_WIDTH == FFX_NSS_THREAD_GROUP_HEIGHT, "The dispatches below assume square thread groups");
   inline static uint32_t kGraphWidth = 0;
@@ -1579,21 +1641,46 @@ struct NeuralSuperSampling {
     return true;
   }
 
-  // the B matrices (per tap, the channels padded to K by the outputs padded to N, zeros in the padding) and the parameters (the
-  // biases with the input zero point folded in, the multipliers, the shifts, then the table) of a layer, appended to `weights`
-  // and `params`; returns the GLSL constants of its `kNssCooperativeCS`
+  // the staged input rows and the C tiles of a workgroup of `kNssCooperativeCS`
+  static uint32_t getCooperativeSharedMemory(const CooperativeLayer& layer, const CooperativeMatrixShape& tile, uint32_t rows) {
+    const uint32_t span = (tile.m - 1) * layer.stride + uint32_t(layer.kernelShape.z);
+    const uint32_t stagedRows = (rows - 1) * layer.stride + uint32_t(layer.kernelShape.y);
+    const uint32_t stagedChannels = (uint32_t(layer.kernelShape.w) + 15) / 16 * 16;
+    return 64 / tile.minSubgroupSize * (stagedRows * span * stagedChannels + tile.k + uint32_t(sizeof(int32_t)) * tile.m * tile.n);
+  }
+
+  // output rows per tile: 4 to load a B tile once for 4 A tiles, fewer if shared memory is short, 0 if even 1 row does not fit;
+  // 1 for tiles larger than 16x16 (Adreno's 64x16 is slow and wrong with several accumulators)
+  static uint32_t getCooperativeRows(const CooperativeLayer& layer, const CooperativeMatrixShape& tile) {
+    for (uint32_t rows = 4; rows; rows /= 2) {
+      const bool isFewEnough = tile.m * tile.n <= kCooperativeMaxMultiRowTile;
+      const bool isSharedMemoryEnough = getCooperativeSharedMemory(layer, tile, rows) <= tile.maxSharedMemorySize;
+      if ((isFewEnough || rows == 1) && isSharedMemoryEnough) {
+        return rows;
+      }
+    }
+    return 0;
+  }
+
+  // the B matrices (per kernel row, its taps' channels padded to 16, padded to K, by the outputs padded to N, zeros in the padding;
+  // a direct layer: per tap and channel, the outputs) and the parameters (the biases with the input zero point folded in, the
+  // multipliers, the shifts, then the table) of a layer, appended to `weights` and `params`; returns the GLSL constants of its shader
   static std::string buildCooperativeLayer(const CooperativeLayer& layer,
                                            const CooperativeMatrixShape& tile,
+                                           bool isDirect,
                                            std::vector<int8_t>& weights,
                                            std::vector<int32_t>& params) {
     auto roundUp = [](uint32_t value, uint32_t multiple) { return (value + multiple - 1) / multiple * multiple; };
     const uint32_t outputs = (uint32_t)layer.kernelShape.x;
-    const uint32_t taps = uint32_t(layer.kernelShape.y * layer.kernelShape.z);
+    const uint32_t kernelHeight = (uint32_t)layer.kernelShape.y;
+    const uint32_t kernelWidth = (uint32_t)layer.kernelShape.z;
+    const uint32_t taps = kernelHeight * kernelWidth;
     const uint32_t channels = (uint32_t)layer.kernelShape.w;
-    const uint32_t paddedChannels = roundUp(channels, tile.k);
-    const uint32_t paddedOutputs = roundUp(outputs, tile.n);
+    const uint32_t stagedChannels = roundUp(channels, 16);
+    const uint32_t rowK = roundUp(kernelWidth * stagedChannels, tile.k);
+    const uint32_t paddedOutputs = isDirect ? outputs : roundUp(outputs, tile.n);
     const size_t weightsAt = weights.size();
-    weights.resize(weightsAt + size_t(taps) * paddedChannels * paddedOutputs, 0);
+    weights.resize(weightsAt + (isDirect ? size_t(taps) * channels : size_t(kernelHeight) * rowK) * paddedOutputs, 0);
     const size_t paramsAt = params.size();
     params.resize(paramsAt + 3 * size_t(paddedOutputs), 0);
     for (uint32_t o = 0; o != outputs; o++) {
@@ -1601,7 +1688,9 @@ struct NeuralSuperSampling {
       for (uint32_t tap = 0; tap != taps; tap++) {
         for (uint32_t c = 0; c != channels; c++) {
           const int32_t w = layer.weights[(size_t(o) * taps + tap) * channels + c];
-          weights[weightsAt + (size_t(tap) * paddedChannels + c) * paddedOutputs + o] = (int8_t)w;
+          const size_t row = isDirect ? size_t(tap) * channels + c
+                                      : size_t(tap / kernelWidth) * rowK + tap % kernelWidth * stagedChannels + c;
+          weights[weightsAt + row * paddedOutputs + o] = (int8_t)w;
           sum += w;
         }
       }
@@ -1620,6 +1709,7 @@ struct NeuralSuperSampling {
         {"kTileM", tile.m},
         {"kTileN", tile.n},
         {"kTileK", tile.k},
+        {"kRows", getCooperativeRows(layer, tile)},
         {"kMinSubgroupSize", tile.minSubgroupSize},
         {"kKernelHeight", layer.kernelShape.y},
         {"kKernelWidth", layer.kernelShape.z},
@@ -1630,7 +1720,8 @@ struct NeuralSuperSampling {
         {"kChannels", channels},
         {"kChannels0", layer.sourceChannels[0]},
         {"kChannels1", layer.sourceChannels[1]},
-        {"kPaddedChannels", paddedChannels},
+        {"kStagedChannels", stagedChannels},
+        {"kRowK", rowK},
         {"kOutputWidth", layer.outputShape.z},
         {"kOutputHeight", layer.outputShape.y},
         {"kOutputs", outputs},
@@ -1691,12 +1782,84 @@ struct NeuralSuperSampling {
     uint32_t groups = 0;
     size_t weightsAt = 0;
     size_t paramsAt = 0;
+    char name[96] = {};
   };
   std::vector<CooperativeDispatch> cooperativeDispatches;
   std::vector<lvk::Holder<lvk::BufferHandle>> cooperativeActivations;
   std::vector<lvk::BufferHandle> activationBuffers; // of every activation, the tensors' buffers included
   lvk::Holder<lvk::BufferHandle> cooperativeWeights;
   lvk::Holder<lvk::BufferHandle> cooperativeParams;
+  // the GPU time of every pass (every layer of the cooperative matrices), with `--timings`
+  enum {
+    kPassSlots = 4,
+    kMaxPassTimestamps = 24,
+  };
+  bool profilePasses = false;
+  lvk::Holder<lvk::QueryPoolHandle> queryPoolPasses;
+  uint32_t passSlotTimestamps[kPassSlots] = {}; // written into a slot and not read back yet
+  const char* passSlotNames[kPassSlots][kMaxPassTimestamps] = {};
+  uint32_t numPassTimestamps = 0;
+  double passTimes[kMaxPassTimestamps] = {}; // ms, summed over passFrames
+  const char* passNames[kMaxPassTimestamps] = {};
+  uint32_t numPassTimes = 0;
+  uint32_t passFrames = 0;
+
+  // reads back the timestamps of the slot this frame writes, 4 frames old, then writes timestamp 0
+  void beginPasses(lvk::IContext* ctx, lvk::ICommandBuffer& buffer) {
+    if (!profilePasses) {
+      return;
+    }
+    const uint32_t slot = frameIndex % kPassSlots;
+    const uint32_t num = passSlotTimestamps[slot];
+    if (num) {
+      uint64_t timestamps[kMaxPassTimestamps] = {};
+      ctx->getQueryPoolResults(queryPoolPasses, slot * kMaxPassTimestamps, num, sizeof(uint64_t) * num, timestamps, sizeof(uint64_t));
+      if (num != numPassTimes) {
+        passFrames = 0;
+        numPassTimes = num;
+        std::fill(passTimes, passTimes + kMaxPassTimestamps, 0.0);
+      }
+      for (uint32_t i = 1; i != num; i++) {
+        passTimes[i] += double(timestamps[i] - timestamps[i - 1]) * ctx->getTimestampPeriodToMs();
+        passNames[i] = passSlotNames[slot][i];
+      }
+      passFrames++;
+    }
+    passSlotTimestamps[slot] = 0;
+    buffer.cmdResetQueryPool(queryPoolPasses, slot * kMaxPassTimestamps, kMaxPassTimestamps);
+    numPassTimestamps = 0;
+    markPass(buffer, nullptr);
+  }
+  void markPass(lvk::ICommandBuffer& buffer, const char* name) {
+    if (!profilePasses) {
+      return;
+    }
+    LVK_ASSERT(numPassTimestamps < kMaxPassTimestamps);
+    const uint32_t slot = frameIndex % kPassSlots;
+    passSlotNames[slot][numPassTimestamps] = name;
+    buffer.cmdWriteTimestamp(queryPoolPasses, slot * kMaxPassTimestamps + numPassTimestamps++);
+  }
+  void endPasses() {
+    if (profilePasses) {
+      passSlotTimestamps[frameIndex % kPassSlots] = numPassTimestamps;
+    }
+  }
+  // the mean of every pass since the last call
+  void logPassTimes() {
+    if (!passFrames) {
+      return;
+    }
+    double total = 0.0;
+    for (uint32_t i = 1; i != numPassTimes; i++) {
+      total += passTimes[i];
+    }
+    LLOGL("NSS GPU time per pass, ms (mean of %u frames, total %.2f):\n", passFrames, total / passFrames);
+    for (uint32_t i = 1; i != numPassTimes; i++) {
+      LLOGL("  %6.2f  %4.1f%%  %s\n", passTimes[i] / passFrames, 100.0 * passTimes[i] / total, passNames[i]);
+    }
+    passFrames = 0;
+    std::fill(passTimes, passTimes + kMaxPassTimestamps, 0.0);
+  }
 
   static float halton(int32_t index, int32_t base) {
     float f = 1.0f;
@@ -1748,12 +1911,20 @@ struct NeuralSuperSampling {
       return false;
     }
 
+    auto graphTensorDesc = [](const int64_t (&dims)[4]) -> lvk::TensorDesc {
+      return {
+          .format = lvk::Format_R_I8,
+          .rank = 4,
+          .dimensions = {dims[0], dims[1], dims[2], dims[3]},
+          .usage = lvk::TensorUsageBits_DataGraph,
+      };
+    };
     // the tensors' buffers: the data graph reaches them through the tensors aliasing them, the cooperative matrices directly
-    auto createTensorBuffer = [ctx](const int64_t (&dims)[4], const char* debugName) -> lvk::Holder<lvk::BufferHandle> {
+    auto createTensorBuffer = [ctx, &graphTensorDesc](const int64_t (&dims)[4], const char* debugName) -> lvk::Holder<lvk::BufferHandle> {
       return ctx->createBuffer({
           .usage = lvk::BufferUsageBits_Storage,
           .storage = lvk::StorageType_Device,
-          .size = size_t(dims[0] * dims[1] * dims[2] * dims[3]),
+          .size = ctx->getTensorBufferSize(graphTensorDesc(dims)),
           .debugName = debugName,
       });
     };
@@ -1761,23 +1932,20 @@ struct NeuralSuperSampling {
     bufTensorKpn = createTensorBuffer(dimsKpn, "NSS: KPN coefficients");
     bufTensorFeedback = createTensorBuffer(dimsFeedback, "NSS: temporal feedback");
 
-    // the same network as int8 cooperative matrices in compute shaders, which needs no VK_ARM_* extension
+    // the same network as int8 cooperative matrices in compute shaders, which needs no VK_ARM_* extension; 16-wide tiles pad
+    // its 4 to 64 outputs the least
     const CooperativeMatrixShape tile =
-        getCooperativeMatrixShape(ctx, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR);
+        getCooperativeMatrixShape(ctx, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, 16);
     std::vector<CooperativeLayer> layers;
     std::vector<glm::ivec4> activations;
     uint32_t cooperativeOutputs[2] = {};
     const bool isComputable = tile.m && buildCooperativeLayers(spirv, vgf.getConstants(), layers, activations, cooperativeOutputs);
-    // the staged input rows and the C tile of every subgroup a workgroup can have
-    bool isSharedMemoryEnough = isComputable;
+    uint32_t sharedMemory = 0;
     for (const CooperativeLayer& layer : layers) {
-      const uint32_t span = (tile.m - 1) * layer.stride + uint32_t(layer.kernelShape.z);
-      const uint32_t stagedRows = 3 * layer.stride + uint32_t(layer.kernelShape.y);
-      const uint32_t paddedChannels = (uint32_t(layer.kernelShape.w) + tile.k - 1) / tile.k * tile.k;
-      const uint32_t sharedMemory = 64 / tile.minSubgroupSize * (stagedRows * span * paddedChannels + sizeof(int32_t) * tile.m * tile.n);
-      isSharedMemoryEnough = isSharedMemoryEnough && sharedMemory <= tile.maxSharedMemorySize;
+      sharedMemory = std::max(sharedMemory, getCooperativeSharedMemory(layer, tile, 1));
     }
-    cooperativeReady = isSharedMemoryEnough && activations[0] == glm::ivec4(1, kGraphHeight, kGraphWidth, kInputChannels) &&
+    const bool isSharedMemoryEnough = sharedMemory <= tile.maxSharedMemorySize;
+    cooperativeReady = isComputable && isSharedMemoryEnough && activations[0] == glm::ivec4(1, kGraphHeight, kGraphWidth, kInputChannels) &&
                        activations[cooperativeOutputs[indexKpn]] == shapeKpn &&
                        activations[cooperativeOutputs[indexFeedback]] == shapeFeedback;
     if (!cooperativeReady) {
@@ -1792,14 +1960,6 @@ struct NeuralSuperSampling {
           "NSS: VK_ARM_tensors and VK_ARM_data_graph are not available (configure with LVK_WITH_ML_EMULATION_LAYER=ON to emulate them)\n");
     }
     lvk::Result result;
-    auto graphTensorDesc = [](const int64_t (&dims)[4]) -> lvk::TensorDesc {
-      return {
-          .format = lvk::Format_R_I8,
-          .rank = 4,
-          .dimensions = {dims[0], dims[1], dims[2], dims[3]},
-          .usage = lvk::TensorUsageBits_DataGraph,
-      };
-    };
     bool tensorsReady = hasTensors;
     if (tensorsReady) {
       tensorInput = ctx->createTensorBufferAliasing(bufTensorInput, 0, graphTensorDesc(dimsInput), "NSS: input tensor", &result);
@@ -1980,17 +2140,41 @@ struct NeuralSuperSampling {
       for (const CooperativeLayer& layer : layers) {
         const size_t weightsAt = weights.size();
         const size_t paramsAt = sizeof(int32_t) * params.size();
-        const std::string code = kNssCooperativeExtensions + buildCooperativeLayer(layer, tile, weights, params) + kNssCooperativeCS;
+        // a tile would be mostly padding; only large tiles are slower than a compute shader (16x16 ones are faster on desktop)
+        const bool isMostlyPadding = uint32_t(layer.kernelShape.x) * 4 <= tile.n;
+        const bool isDirect = isMostlyPadding && tile.m * tile.n > kCooperativeMaxMultiRowTile;
+        const std::string code = kNssCooperativeExtensions + buildCooperativeLayer(layer, tile, isDirect, weights, params) + kNssLayerCS +
+                                 (isDirect ? kNssDirectCS : kNssCooperativeCS);
+        const uint32_t rows = getCooperativeRows(layer, tile);
+        const uint32_t pixels = uint32_t(layer.outputShape.z * layer.outputShape.y);
         CooperativeDispatch dispatch = {
             .sm = ctx->createShaderModule({code.c_str(), lvk::Stage_Comp, "Shader Module: NSS cooperative matrices (comp)"}),
             .sources = {layer.sources[0], layer.sources[1]},
             .output = layer.output,
-            .groups = (uint32_t(layer.outputShape.z + tile.m - 1) / tile.m * (uint32_t(layer.outputShape.y + 3) / 4) +
-                       kCooperativeTilesPerGroup - 1) /
-                      kCooperativeTilesPerGroup,
+            .groups = isDirect
+                          ? (pixels + 63) / 64
+                          : (uint32_t(layer.outputShape.z + tile.m - 1) / tile.m * ((uint32_t(layer.outputShape.y) + rows - 1) / rows) +
+                             kCooperativeTilesPerGroup - 1) /
+                                kCooperativeTilesPerGroup,
             .weightsAt = weightsAt,
             .paramsAt = paramsAt,
         };
+        snprintf(dispatch.name,
+                 sizeof(dispatch.name),
+                 isDirect ? "layer %u: %ux%u/%u%s, %u -> %u channels, %ux%u, direct"
+                          : "layer %u: %ux%u/%u%s, %u -> %u channels, %ux%u, %ux%u tiles, %u rows",
+                 (uint32_t)cooperativeDispatches.size(),
+                 (uint32_t)layer.kernelShape.y,
+                 (uint32_t)layer.kernelShape.z,
+                 (uint32_t)layer.stride,
+                 layer.upsample ? " upsampled" : "",
+                 (uint32_t)layer.kernelShape.w,
+                 (uint32_t)layer.kernelShape.x,
+                 (uint32_t)layer.outputShape.z,
+                 (uint32_t)layer.outputShape.y,
+                 tile.m,
+                 tile.n,
+                 rows);
         dispatch.pipeline = ctx->createComputePipeline({.smComp = dispatch.sm, .debugName = "NSS: cooperative matrices"});
         cooperativeDispatches.push_back(std::move(dispatch));
       }
@@ -2016,6 +2200,7 @@ struct NeuralSuperSampling {
             1000.0 * (glfwGetTime() - start));
     }
 
+    queryPoolPasses = ctx->createQueryPool(kPassSlots * kMaxPassTimestamps, "Query pool: NSS passes");
     supported = graphReady || cooperativeReady;
     path = graphReady ? NssPath_DataGraph : NssPath_Cooperative;
     resetHistory = true;
@@ -2087,6 +2272,7 @@ struct NeuralSuperSampling {
     resetHistory = false;
 
     const NssConstants constants = makeConstants(reset);
+    beginPasses(ctx, buffer);
     buffer.cmdUpdateBuffer(bufConstants, 0, sizeof(constants), &constants);
 
     const lvk::TextureHandle lumaDerivTm1 = texLumaDeriv[(frameIndex + 1) & 1];
@@ -2137,6 +2323,7 @@ struct NeuralSuperSampling {
                            .buffers = {bufConstants},
                        });
     buffer.cmdPopDebugGroupLabel();
+    markPass(buffer, "depth scatter");
 
     // the cooperative matrices read and write the tensors' buffers directly
     const bool isGraph = path == NssPath_DataGraph;
@@ -2156,11 +2343,13 @@ struct NeuralSuperSampling {
             .tensors = {tensorsInput, isGraph ? 1u : 0u},
         });
     buffer.cmdPopDebugGroupLabel();
+    markPass(buffer, "preprocess");
 
     if (isGraph) {
       buffer.cmdPushDebugGroupLabel("NSS: data graph", 0xff0000ff);
       buffer.cmdDispatchDataGraph(pipelineGraph, graphInputs, graphOutputs);
       buffer.cmdPopDebugGroupLabel();
+      markPass(buffer, "data graph");
     } else {
       buffer.cmdPushDebugGroupLabel("NSS: cooperative matrices", 0xff0000ff);
       for (const CooperativeDispatch& layer : cooperativeDispatches) {
@@ -2176,6 +2365,7 @@ struct NeuralSuperSampling {
             .params = ctx->gpuAddress(cooperativeParams, layer.paramsAt),
         });
         buffer.cmdDispatch({layer.groups, 1, 1}, {.buffers = {source0, source1, destination}});
+        markPass(buffer, layer.name);
       }
       buffer.cmdPopDebugGroupLabel();
     }
@@ -2202,6 +2392,7 @@ struct NeuralSuperSampling {
                              .tensors = {tensorsFeedback, isGraph ? 1u : 0u},
                          });
       buffer.cmdPopDebugGroupLabel();
+      markPass(buffer, "feedback to texture");
     }
 
     buffer.cmdPushDebugGroupLabel("NSS: postprocess", 0xff0000ff);
@@ -2215,6 +2406,8 @@ struct NeuralSuperSampling {
                            .tensors = {tensorsOutput, isGraph ? 2u : 0u},
                        });
     buffer.cmdPopDebugGroupLabel();
+    markPass(buffer, "postprocess");
+    endPasses();
   }
 };
 
@@ -2265,6 +2458,7 @@ VULKAN_APP_MAIN {
   const VulkanAppConfig cfg{
       .width = (int)(windowHeight * 16 / 9),
       .height = (int)windowHeight,
+      .framebufferScalar = 1, // NSS upscales to the native resolution
       .resizable = false,
       .initialCameraPos = vec3(-100, 40, -47),
       .initialCameraTarget = vec3(0, 35, 0),
@@ -2273,6 +2467,7 @@ VULKAN_APP_MAIN {
               .enableValidationGpuAV = false,
               .swapchainUseSurfacePreTransform = true,
               .layers = {"VK_LAYER_ML_Graph_Emulation", "VK_LAYER_ML_Tensor_Emulation"},
+              .initialMaxTextures = 1024, // room for every Bistro texture: none recreates the pipelines as it streams in
           },
   };
   VULKAN_APP_DECLARE(app, cfg);
@@ -2322,6 +2517,7 @@ VULKAN_APP_MAIN {
 #endif // ANDROID
   }
 
+  nss_.profilePasses = measureTime;
   nss_.init(ctx_);
   // `--nss-cm` prefers the cooperative matrices to the data graph
   nss_.path = preferCooperative && nss_.cooperativeReady ? NssPath_Cooperative : nss_.path;
@@ -2380,7 +2576,7 @@ VULKAN_APP_MAIN {
     nss_.jitterPrev = nss_.jitter;
     nss_.jitter = useNSS ? NeuralSuperSampling::jitterOffset(nss_.frameIndex) : vec2(0.0f);
     const float aspectRatio = (float)sceneWidth_ / (float)sceneHeight_;
-    const mat4 projNoJitter = glm::perspectiveRH_ZO(kCameraFovY, aspectRatio, kCameraNear, kCameraFar);
+    const mat4 projNoJitter = glm::perspective(kCameraFovY, aspectRatio, kCameraNear, kCameraFar);
     const mat4 proj =
         glm::translate(mat4(1.0f), vec3(-2.0f * nss_.jitter.x / sceneWidth_, 2.0f * nss_.jitter.y / sceneHeight_, 0.0f)) * projNoJitter;
     const mat4 viewMatrix = app.camera_.getViewMatrix();
@@ -2614,6 +2810,9 @@ VULKAN_APP_MAIN {
             gpuTimer_.stageTime[GPUTimestamp_Scene],
             gpuTimer_.stageTime[GPUTimestamp_NSS],
             gpuTimer_.stageTime[GPUTimestamp_Present]);
+    }
+    if (measureTime && frameCounter % 600 == 0) {
+      nss_.logPassTimes();
     }
 
     frameCounter++;
