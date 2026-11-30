@@ -22,6 +22,7 @@
 #include <android/asset_manager_jni.h>
 #include <android/native_window_jni.h>
 #include <fcntl.h>
+#include <lvk/vulkan/VulkanClasses.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -181,18 +182,43 @@ static void handle_cmd(android_app* androidApp, int32_t cmd) {
 
   LLOGD("handle_cmd(%s)", cmdToString(cmd));
 
+  app->savePipelineCache();
+
   switch (cmd) {
   case APP_CMD_INIT_WINDOW:
     if (androidApp->window) {
       app->width_ = ANativeWindow_getWidth(androidApp->window) / app->cfg_.framebufferScalar;
       app->height_ = ANativeWindow_getHeight(androidApp->window) / app->cfg_.framebufferScalar;
-      if (!app->ctx_)
+      if (!app->ctx_) {
         app->ctx_ = lvk::createVulkanContextWithSwapchain(androidApp->window, app->width_, app->height_, app->cfg_.contextConfig);
+      } else {
+        // back from the background: the app keeps its resources, only the window is new
+        static_cast<lvk::VulkanContext*>(app->ctx_.get())->recreateSurface(androidApp->window, nullptr, app->width_, app->height_);
+        app->depthTexture_.reset();
+      }
     }
     return;
   case APP_CMD_TERM_WINDOW:
-    app->ctx_ = nullptr;
+    // the context outlives the window (the app holds its resources): nothing is rendered until the next APP_CMD_INIT_WINDOW
+    if (app->ctx_) {
+      app->ctx_->wait({});
+    }
     return;
+  case APP_CMD_WINDOW_RESIZED: {
+    // here, on the render thread: the swapchain is never recreated while a frame is acquiring its image
+    if (!app->ctx_ || !androidApp->window) {
+      return;
+    }
+    const int w = ANativeWindow_getWidth(androidApp->window) / app->cfg_.framebufferScalar;
+    const int h = ANativeWindow_getHeight(androidApp->window) / app->cfg_.framebufferScalar;
+    if (app->width_ != w || app->height_ != h) {
+      app->width_ = w;
+      app->height_ = h;
+      app->ctx_->initSwapchain(w, h);
+      app->depthTexture_.reset();
+    }
+    return;
+  }
   }
 }
 
@@ -254,25 +280,6 @@ static int32_t handle_input(android_app* androidApp, AInputEvent* event) {
   }
 
   return 0;
-}
-
-static void resize_callback(ANativeActivity* activity, ANativeWindow* window) {
-  LLOGD("resize_callback()");
-
-  VulkanApp* app = (VulkanApp*)activity->instance;
-  const int w = ANativeWindow_getWidth(window) / app->cfg_.framebufferScalar;
-  const int h = ANativeWindow_getHeight(window) / app->cfg_.framebufferScalar;
-  if (app->width_ != w || app->height_ != h) {
-    app->width_ = w;
-    app->height_ = h;
-    if (app->ctx_) {
-      app->ctx_->initSwapchain(w, h);
-      app->depthTexture_.reset();
-      LLOGD("Swapchain recreated");
-    }
-  }
-
-  LLOGD("resize_callback()<-");
 }
 
 } // extern "C"
@@ -416,6 +423,13 @@ VulkanApp::VulkanApp(int argc, char* argv[], const VulkanAppConfig& cfg) : cfg_(
   }
 
 #if defined(ANDROID)
+  if (const char* dataPath = androidApp_->activity->internalDataPath; dataPath && !cfg_.contextConfig.pipelineCacheData) {
+    pipelineCacheFile_ = std::string(dataPath) + "/pipeline_cache.bin";
+    pipelineCacheData_ = loadFile(pipelineCacheFile_.c_str());
+    cfg_.contextConfig.pipelineCacheData = pipelineCacheData_.data();
+    cfg_.contextConfig.pipelineCacheDataSize = pipelineCacheData_.size();
+    LLOGL("Pipeline cache: %zu bytes\n", pipelineCacheData_.size());
+  }
   androidApp_->userData = this;
   androidApp_->onAppCmd = handle_cmd;
   androidApp_->onInputEvent = handle_input;
@@ -437,9 +451,6 @@ VulkanApp::VulkanApp(int argc, char* argv[], const VulkanAppConfig& cfg) : cfg_(
 
   if (!ctx_)
     return;
-
-  androidApp_->activity->instance = this;
-  androidApp_->activity->callbacks->onNativeWindowResized = resize_callback;
 #else
 #if LVK_WITH_OPENXR
   if (cfg_.enableOpenXR) {
@@ -544,6 +555,22 @@ VulkanApp::VulkanApp(int argc, char* argv[], const VulkanAppConfig& cfg) : cfg_(
   imgui_ = std::make_unique<lvk::ImGuiRenderer>(
       *ctx_, window_, (folderThirdParty_ + "3D-Graphics-Rendering-Cookbook/data/OpenSans-Light.ttf").c_str(), 30.0f);
 #endif // ANDROID
+  // splash screen: the samples load their content before the first frame, the swapchain shows this one until then
+  {
+    const lvk::Framebuffer framebuffer = {.color = {{.texture = ctx_->getCurrentSwapchainTexture()}}};
+    lvk::ICommandBuffer& buffer = ctx_->acquireCommandBuffer();
+    imgui_->beginFrame(framebuffer);
+    const ImVec2 size = ImGui::GetIO().DisplaySize;
+    ImGui::PushFont(nullptr, std::min(size.x, size.y) / 16.0f);
+    const ImVec2 textSize = ImGui::CalcTextSize("Loading...");
+    ImGui::GetForegroundDrawList()->AddText(
+        ImVec2((size.x - textSize.x) * 0.5f, (size.y - textSize.y) * 0.5f), IM_COL32_WHITE, "Loading...");
+    ImGui::PopFont();
+    buffer.cmdBeginRendering({.color = {{.loadOp = lvk::LoadOp_Clear, .clearColor = {0.0f, 0.0f, 0.0f, 1.0f}}}}, framebuffer);
+    imgui_->endFrame(buffer);
+    buffer.cmdEndRendering();
+    ctx_->submit(buffer, framebuffer.color[0].texture);
+  }
 }
 
 VulkanApp::~VulkanApp() {
@@ -571,6 +598,9 @@ VulkanApp::~VulkanApp() {
     return;
   }
 #endif // LVK_WITH_OPENXR
+#if defined(ANDROID)
+  savePipelineCache();
+#endif // ANDROID
   ctx_ = nullptr;
 #if LVK_WITH_GLFW
   glfwDestroyWindow(window_);
@@ -635,7 +665,9 @@ void VulkanApp::run(DrawFrameFunc drawFrame) {
       accTime -= kTimeQuantum;
       simulatedTime_ += kTimeQuantum;
     }
-    if (ctx_) {
+    // without a window (in the background) the app sleeps in ALooper_pollOnce() until the next command
+    const bool hasWindow = ctx_ && androidApp_->window;
+    if (hasWindow) {
       const float ratio = width_ / (float)height_;
 
       const bool justPressed = mouseState_.pressedLeft && !imguiLastPressedLeft_;
@@ -660,7 +692,7 @@ void VulkanApp::run(DrawFrameFunc drawFrame) {
       };
       drawFrame({&view, 1}, deltaSeconds);
     }
-    if (ALooper_pollOnce(0, nullptr, &events, (void**)&source) >= 0) {
+    if (ALooper_pollOnce(hasWindow ? 0 : -1, nullptr, &events, (void**)&source) >= 0) {
       if (source) {
         source->process(androidApp_, source);
       }
@@ -949,6 +981,35 @@ std::vector<uint8_t> VulkanApp::loadFile(const char* filePath) const {
   fclose(f);
   return data;
 }
+
+#if defined(ANDROID)
+// called on every lifecycle command and when the app is destroyed: a kill without notice loses only the pipelines since the last one
+void VulkanApp::savePipelineCache() {
+  if (!ctx_ || pipelineCacheFile_.empty()) {
+    return;
+  }
+  const size_t size = ctx_->getPipelineCacheData(nullptr, 0);
+  if (!size || size == pipelineCacheData_.size()) {
+    return;
+  }
+  std::vector<uint8_t> data(size);
+  data.resize(ctx_->getPipelineCacheData(data.data(), size));
+  // a file cut short by a kill would be worse than none: write it aside and rename it over the old one
+  const std::string tmpFile = pipelineCacheFile_ + ".tmp";
+  FILE* f = fopen(tmpFile.c_str(), "wb");
+  if (!f) {
+    return;
+  }
+  const bool isWritten = fwrite(data.data(), 1, data.size(), f) == data.size();
+  fclose(f);
+  if (!isWritten || rename(tmpFile.c_str(), pipelineCacheFile_.c_str())) {
+    return;
+  }
+  pipelineCacheData_ = std::move(data);
+  cfg_.contextConfig.pipelineCacheData = pipelineCacheData_.data();
+  cfg_.contextConfig.pipelineCacheDataSize = pipelineCacheData_.size();
+}
+#endif // ANDROID
 
 #if LVK_WITH_OPENXR
 
