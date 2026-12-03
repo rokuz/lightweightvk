@@ -958,8 +958,6 @@ struct VulkanContextImpl final {
   };
   YcbcrConversionData ycbcrConversionData_[256]; // indexed by lvk::Format
   uint32_t numYcbcrSamplers_ = 0;
-  // max of all used values of VkSamplerYcbcrConversionImageFormatProperties::combinedImageSamplerDescriptorCount
-  uint32_t maxCombinedImageSamplerDescriptorCount_ = 1;
   // Adreno 840: texture pool index of the active YUV texture for the single non-array descriptor slot
   uint32_t workaround_activeYuvTextureIndex_ = UINT32_MAX;
 
@@ -3128,12 +3126,12 @@ void lvk::CommandBuffer::cmdBindRenderPipeline(lvk::RenderPipelineHandle handle)
     vkCmdBindPipeline(wrapper_->cmdBuf_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     ctx_->bindDefaultDescriptorSets(wrapper_->cmdBuf_, VK_PIPELINE_BIND_POINT_GRAPHICS, rps->pipelineLayout_);
     if (inputAttachments_.count) {
-      vkCmdPushDescriptorSetKHR(wrapper_->cmdBuf_,
-                                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                rps->pipelineLayout_,
-                                kDescriptorSet_InputAttachments,
-                                inputAttachments_.count,
-                                inputAttachments_.writes);
+      vkCmdPushDescriptorSet(wrapper_->cmdBuf_,
+                             VK_PIPELINE_BIND_POINT_GRAPHICS,
+                             rps->pipelineLayout_,
+                             kDescriptorSet_InputAttachments,
+                             inputAttachments_.count,
+                             inputAttachments_.writes);
     }
   }
 }
@@ -3212,12 +3210,10 @@ void lvk::CommandBuffer::cmdBindIndexBuffer(BufferHandle indexBuffer, IndexForma
   lvk::VulkanBuffer* buf = ctx_->buffersPool_.get(indexBuffer);
 
   LVK_ASSERT(!buf || buf->vkUsageFlags_ & VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-  LVK_ASSERT_MSG(buf || ctx_->has_KHR_maintenance6_, "An empty index buffer requires `.maintenance6`");
   LVK_ASSERT_MSG(buf || bufferOffset == 0, "An empty index buffer requires a zero `bufferOffset`");
 
   const VkIndexType type = indexFormatToVkIndexType(indexFormat);
-  // TODO: remove KHR to update to Vulkan 1.4
-  vkCmdBindIndexBuffer2KHR(wrapper_->cmdBuf_, buf ? buf->vkBuffer_ : VK_NULL_HANDLE, bufferOffset, bufferSize, type);
+  vkCmdBindIndexBuffer2(wrapper_->cmdBuf_, buf ? buf->vkBuffer_ : VK_NULL_HANDLE, bufferOffset, bufferSize, type);
 }
 
 void lvk::CommandBuffer::cmdPushConstants(const void* data, size_t size, size_t offset) {
@@ -4408,7 +4404,7 @@ void lvk::VulkanStagingDevice::imageData2D(VulkanImage& image,
           layoutAfterUpload,
           VkImageSubresourceRange{imageAspect, currentMipLevel, 1, currentLayer, 1});
 
-      offset += lvk::getTextureBytesPerLayer(imageRegion.extent.width, imageRegion.extent.height, texFormat, currentMipLevel);
+      offset += lvk::getTextureBytesPerLayer(imageRegion.extent.width, imageRegion.extent.height, texFormat, mipLevel);
     }
   }
 
@@ -4421,111 +4417,127 @@ void lvk::VulkanStagingDevice::imageData2D(VulkanImage& image,
 void lvk::VulkanStagingDevice::imageData3D(VulkanImage& image,
                                            const VkOffset3D& offset,
                                            const VkExtent3D& extent,
+                                           uint32_t baseMipLevel,
+                                           uint32_t numMipLevels,
                                            VkFormat format,
                                            const void* data) {
   LVK_PROFILER_FUNCTION();
-  LVK_ASSERT_MSG(image.numLevels_ == 1, "Can handle only 3D images with exactly 1 mip-level");
+  LVK_ASSERT(baseMipLevel + numMipLevels <= image.numLevels_);
   // only images which can be sampled are allowed to use VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
   const VkImageLayout layoutAfterUpload = (image.vkUsageFlags_ & VK_IMAGE_USAGE_SAMPLED_BIT) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                                                                                              : VK_IMAGE_LAYOUT_GENERAL;
 
-  const uint64_t sliceBytes64 = (uint64_t)extent.width * extent.height * getBytesPerPixel(format);
-  LVK_ASSERT_MSG(sliceBytes64 <= UINT32_MAX, "Single depth slice exceeds 4 GB");
-  const uint32_t sliceBytes = (uint32_t)sliceBytes64;
+  const bool coversFullImage = !offset.x && !offset.y && !offset.z && extent.width == std::max(1u, image.vkExtent_.width >> baseMipLevel) &&
+                               extent.height == std::max(1u, image.vkExtent_.height >> baseMipLevel) &&
+                               extent.depth == std::max(1u, image.vkExtent_.depth >> baseMipLevel);
 
-  const uint32_t maxSlicesPerBatch = std::max(1u, (uint32_t)(ctx_.config_.maxStagingBufferSize / sliceBytes));
-
-  ensureStagingBufferSize((VkDeviceSize)sliceBytes * maxSlicesPerBatch);
+  LVK_ASSERT(coversFullImage || image.vkImageLayout_ != VK_IMAGE_LAYOUT_UNDEFINED);
+  LVK_ASSERT_MSG(numMipLevels == 1 || coversFullImage,
+                 "Uploading mip-levels with an image region that is smaller than the base mip-level is not supported");
 
   const uint8_t* srcPtr = static_cast<const uint8_t*>(data);
-  uint32_t remainingSlices = extent.depth;
-  uint32_t currentZ = offset.z;
 
-  lvk::VulkanBuffer* stagingBuffer = ctx_.buffersPool_.get(stagingBuffer_);
-
-  while (remainingSlices) {
-    const uint32_t batchSlices = std::min(remainingSlices, maxSlicesPerBatch);
-    const VkDeviceSize batchBytes = (VkDeviceSize)batchSlices * sliceBytes;
-
-    MemoryRegionDesc desc = getNextFreeOffset(batchBytes);
-    if (desc.size_ < batchBytes) {
-      waitAndReset();
-      desc = getNextFreeOffset(batchBytes);
-    }
-    LVK_ASSERT(desc.size_ >= batchBytes);
-
-    stagingBuffer->bufferSubData(ctx_, desc.offset_, batchBytes, srcPtr);
-
-    const auto& wrapper = ctx_.immediate_->acquire();
-
-    // first batch: transition the whole image UNDEFINED -> TRANSFER_DST_OPTIMAL
-    if (remainingSlices == extent.depth) {
-      lvk::imageMemoryBarrier2(wrapper.cmdBuf_,
-                               image.vkImage_,
-                               StageAccess{.stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, .access = VK_ACCESS_2_NONE},
-                               StageAccess{.stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .access = VK_ACCESS_2_TRANSFER_WRITE_BIT},
-                               VK_IMAGE_LAYOUT_UNDEFINED,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                               VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
-    }
-
-    const VkBufferImageCopy2 copy = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-        .bufferOffset = desc.offset_,
-        .bufferRowLength = 0,
-        .bufferImageHeight = 0,
-        .imageSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-        .imageOffset = {offset.x, offset.y, (int32_t)currentZ},
-        .imageExtent = {extent.width, extent.height, batchSlices},
+  for (uint32_t mipLevel = 0; mipLevel != numMipLevels; mipLevel++) {
+    const uint32_t currentMipLevel = baseMipLevel + mipLevel;
+    const VkExtent3D levelExtent = {
+        .width = std::max(1u, extent.width >> mipLevel),
+        .height = std::max(1u, extent.height >> mipLevel),
+        .depth = std::max(1u, extent.depth >> mipLevel),
     };
-    if (ctx_.has_KHR_device_address_commands_) {
-      // vkCmdCopyBufferToImage2() is a legacy command when VK_KHR_device_address_commands is enabled
-      const VkDeviceMemoryImageCopyKHR memoryCopy = {
-          .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY_KHR,
-          .addressRange = {.address = stagingBuffer->vkDeviceAddress_ + copy.bufferOffset, .size = stagingBufferSize_ - copy.bufferOffset},
-          .addressFlags = stagingBuffer->getVkAddressCommandFlags(),
-          .imageSubresource = copy.imageSubresource,
-          .imageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-          .imageOffset = copy.imageOffset,
-          .imageExtent = copy.imageExtent,
+
+    const uint64_t sliceBytes64 = (uint64_t)levelExtent.width * levelExtent.height * getBytesPerPixel(format);
+    LVK_ASSERT_MSG(sliceBytes64 <= UINT32_MAX, "Single depth slice exceeds 4 GB");
+    const uint32_t sliceBytes = (uint32_t)sliceBytes64;
+
+    const uint32_t maxSlicesPerBatch = std::max(1u, (uint32_t)(ctx_.config_.maxStagingBufferSize / sliceBytes));
+
+    ensureStagingBufferSize((VkDeviceSize)sliceBytes * std::min(maxSlicesPerBatch, levelExtent.depth));
+
+    lvk::VulkanBuffer* stagingBuffer = ctx_.buffersPool_.get(stagingBuffer_);
+
+    for (uint32_t slice = 0; slice < levelExtent.depth; slice += maxSlicesPerBatch) {
+      const uint32_t batchSlices = std::min(levelExtent.depth - slice, maxSlicesPerBatch);
+      const VkDeviceSize batchBytes = (VkDeviceSize)batchSlices * sliceBytes;
+      const bool isFirstBatch = slice == 0;
+      const bool isLastBatch = slice + batchSlices == levelExtent.depth;
+
+      MemoryRegionDesc desc = getNextFreeOffset(batchBytes);
+      if (desc.size_ < batchBytes) {
+        waitAndReset();
+        desc = getNextFreeOffset(batchBytes);
+      }
+      LVK_ASSERT(desc.size_ >= batchBytes);
+
+      stagingBuffer->bufferSubData(ctx_, desc.offset_, batchBytes, srcPtr);
+
+      const lvk::VulkanImmediateCommands::CommandBufferWrapper& wrapper = ctx_.immediate_->acquire();
+
+      if (isFirstBatch) {
+        lvk::imageMemoryBarrier2(wrapper.cmdBuf_,
+                                 image.vkImage_,
+                                 StageAccess{.stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, .access = VK_ACCESS_2_NONE},
+                                 StageAccess{.stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .access = VK_ACCESS_2_TRANSFER_WRITE_BIT},
+                                 coversFullImage ? VK_IMAGE_LAYOUT_UNDEFINED : image.vkImageLayout_,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, currentMipLevel, 1, 0, 1});
+      }
+
+      const VkBufferImageCopy2 copy = {
+          .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+          .bufferOffset = desc.offset_,
+          .bufferRowLength = 0,
+          .bufferImageHeight = 0,
+          .imageSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, currentMipLevel, 0, 1},
+          .imageOffset = {.x = offset.x, .y = offset.y, .z = offset.z + (int32_t)slice},
+          .imageExtent = {.width = levelExtent.width, .height = levelExtent.height, .depth = batchSlices},
       };
-      const VkCopyDeviceMemoryImageInfoKHR copyInfo = {
-          .sType = VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO_KHR,
-          .image = image.vkImage_,
-          .regionCount = 1,
-          .pRegions = &memoryCopy,
-      };
-      vkCmdCopyMemoryToImageKHR(wrapper.cmdBuf_, &copyInfo);
-    } else {
-      const VkCopyBufferToImageInfo2 copyInfo = {
-          .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
-          .srcBuffer = stagingBuffer->vkBuffer_,
-          .dstImage = image.vkImage_,
-          .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-          .regionCount = 1,
-          .pRegions = &copy,
-      };
-      vkCmdCopyBufferToImage2(wrapper.cmdBuf_, &copyInfo);
+      if (ctx_.has_KHR_device_address_commands_) {
+        // vkCmdCopyBufferToImage2() is a legacy command when VK_KHR_device_address_commands is enabled
+        const VkDeviceMemoryImageCopyKHR memoryCopy = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY_KHR,
+            .addressRange = {.address = stagingBuffer->vkDeviceAddress_ + copy.bufferOffset,
+                             .size = stagingBufferSize_ - copy.bufferOffset},
+            .addressFlags = stagingBuffer->getVkAddressCommandFlags(),
+            .imageSubresource = copy.imageSubresource,
+            .imageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .imageOffset = copy.imageOffset,
+            .imageExtent = copy.imageExtent,
+        };
+        const VkCopyDeviceMemoryImageInfoKHR copyInfo = {
+            .sType = VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO_KHR,
+            .image = image.vkImage_,
+            .regionCount = 1,
+            .pRegions = &memoryCopy,
+        };
+        vkCmdCopyMemoryToImageKHR(wrapper.cmdBuf_, &copyInfo);
+      } else {
+        const VkCopyBufferToImageInfo2 copyInfo = {
+            .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+            .srcBuffer = stagingBuffer->vkBuffer_,
+            .dstImage = image.vkImage_,
+            .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .regionCount = 1,
+            .pRegions = &copy,
+        };
+        vkCmdCopyBufferToImage2(wrapper.cmdBuf_, &copyInfo);
+      }
+
+      if (isLastBatch) {
+        lvk::imageMemoryBarrier2(wrapper.cmdBuf_,
+                                 image.vkImage_,
+                                 StageAccess{.stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .access = VK_ACCESS_2_TRANSFER_WRITE_BIT},
+                                 StageAccess{.stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                             .access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT},
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 layoutAfterUpload,
+                                 VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, currentMipLevel, 1, 0, 1});
+      }
+
+      desc.handle_ = ctx_.immediate_->submit(wrapper);
+      insertRegion(desc);
+
+      srcPtr += batchBytes;
     }
-
-    // last batch: transition the whole image out of TRANSFER_DST_OPTIMAL
-    if (remainingSlices == batchSlices) {
-      lvk::imageMemoryBarrier2(
-          wrapper.cmdBuf_,
-          image.vkImage_,
-          StageAccess{.stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .access = VK_ACCESS_2_TRANSFER_WRITE_BIT},
-          StageAccess{.stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT},
-          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-          layoutAfterUpload,
-          VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
-    }
-
-    desc.handle_ = ctx_.immediate_->submit(wrapper);
-    insertRegion(desc);
-
-    srcPtr += batchBytes;
-    currentZ += batchSlices;
-    remainingSlices -= batchSlices;
   }
 
   image.vkImageLayout_ = layoutAfterUpload;
@@ -5669,7 +5681,7 @@ lvk::Holder<lvk::TextureHandle> lvk::VulkanContext::createTexture(const TextureD
   }
 
   if (desc.data) {
-    LVK_ASSERT(desc.type == TextureType_2D || desc.type == TextureType_Cube);
+    LVK_ASSERT(desc.type == TextureType_2D || desc.type == TextureType_3D || desc.type == TextureType_Cube);
     LVK_ASSERT(desc.dataNumMipLevels <= desc.numMipLevels);
     const uint32_t numLayers = desc.type == TextureType_Cube ? 6 : 1;
     Result res = upload(handle, {.dimensions = desc.dimensions, .numLayers = numLayers, .numMipLevels = desc.dataNumMipLevels}, desc.data);
@@ -6180,10 +6192,6 @@ const VkSamplerYcbcrConversionInfo* lvk::VulkanContext::getOrCreateYcbcrConversi
   vkGetPhysicalDeviceImageFormatProperties2(getVkPhysicalDevice(), &imageFormatInfo, &imageFormatProps);
 
   LVK_ASSERT(samplerYcbcrConversionImageFormatProps.combinedImageSamplerDescriptorCount <= 3);
-
-  // update maximum
-  pimpl_->maxCombinedImageSamplerDescriptorCount_ =
-      std::max(pimpl_->maxCombinedImageSamplerDescriptorCount_, samplerYcbcrConversionImageFormatProps.combinedImageSamplerDescriptorCount);
 
   const VkSamplerCreateInfo cinfo = samplerStateDescToVkSamplerCreateInfo({}, getVkPhysicalDeviceProperties().limits);
 
@@ -7265,9 +7273,12 @@ lvk::Result lvk::VulkanContext::upload(lvk::TextureHandle handle,
   VkFormat vkFormat = texture->vkImageFormat_;
 
   if (texture->vkType_ == VK_IMAGE_TYPE_3D) {
+    LVK_ASSERT_MSG(!bufferRowLength, "`bufferRowLength` is not supported for 3D textures");
     stagingDevice_->imageData3D(*texture,
                                 VkOffset3D{range.offset.x, range.offset.y, range.offset.z},
                                 VkExtent3D{range.dimensions.width, range.dimensions.height, range.dimensions.depth},
+                                range.mipLevel,
+                                range.numMipLevels,
                                 vkFormat,
                                 data);
   } else {
@@ -8543,21 +8554,12 @@ lvk::Result lvk::VulkanContext::initContext(const HWDeviceDesc& desc) {
   if (config_.vulkanVersion >= VulkanVersion_1_4) {
     addNextPhysicalDeviceProperties(&vkPhysicalDeviceVulkan14Properties_);
     vkFeatures13_.pNext = &vkFeatures14_;
-  } else if (hasExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, allDeviceExtensions)) {
+  } else {
     addNextPhysicalDeviceProperties(&vkMaintenance6Properties_);
   }
 
   vkGetPhysicalDeviceFeatures2(vkPhysicalDevice_, &vkFeatures10_);
   vkGetPhysicalDeviceProperties2(vkPhysicalDevice_, &vkPhysicalDeviceProperties2_);
-
-  // VK_KHR_maintenance6 (promoted to Vulkan 1.4) reports the device-wide maximum number of descriptors a single combined image
-  // sampler may consume (multi-planar YCbCr formats). Initialize it here so the bindless descriptor pool is sized correctly upfront,
-  // instead of relying solely on the per-format value queried lazily in getOrCreateYcbcrConversionInfo()
-  if (config_.vulkanVersion >= VulkanVersion_1_4) {
-    pimpl_->maxCombinedImageSamplerDescriptorCount_ = vkPhysicalDeviceVulkan14Properties_.maxCombinedImageSamplerDescriptorCount;
-  } else if (hasExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, allDeviceExtensions)) {
-    pimpl_->maxCombinedImageSamplerDescriptorCount_ = vkMaintenance6Properties_.maxCombinedImageSamplerDescriptorCount;
-  }
 
   const uint32_t apiVersion = vkPhysicalDeviceProperties2_.properties.apiVersion;
 
@@ -8903,14 +8905,13 @@ lvk::Result lvk::VulkanContext::initContext(const HWDeviceDesc& desc) {
   if (config_.vulkanVersion < VulkanVersion_1_4) {
     addExtension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, nullptr);
     addExtension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, &maintenance5Features);
+    addExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, &maintenance6Features);
     addExtension(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, &dynamicRenderingLocalReadFeatures);
-    addOptionalExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, has_KHR_maintenance6_, &maintenance6Features);
     if (!addOptionalExtension(VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME, has_8BitIndices_, &indexTypeUint8Features)) {
       addOptionalExtension(VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME, has_8BitIndices_, &indexTypeUint8Features);
     }
     addOptionalExtension(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME, has_EXT_host_image_copy_, &hostImageCopyFeatures);
   } else {
-    has_KHR_maintenance6_ = vkFeatures14_.maintenance6 == VK_TRUE; // promoted to core in Vulkan 1.4
     has_EXT_host_image_copy_ = vkFeatures14_.hostImageCopy == VK_TRUE; // promoted to core in Vulkan 1.4
   }
 #if defined(LVK_WITH_TRACY)
@@ -9213,6 +9214,10 @@ lvk::Result lvk::VulkanContext::initContext(const HWDeviceDesc& desc) {
     vkTransitionImageLayout = vkTransitionImageLayoutEXT;
   if (!vkCopyMemoryToImage)
     vkCopyMemoryToImage = vkCopyMemoryToImageEXT;
+  if (!vkCmdPushDescriptorSet)
+    vkCmdPushDescriptorSet = vkCmdPushDescriptorSetKHR;
+  if (!vkCmdBindIndexBuffer2)
+    vkCmdBindIndexBuffer2 = vkCmdBindIndexBuffer2KHR;
   if (!vkReleaseSwapchainImagesKHR)
     vkReleaseSwapchainImagesKHR = vkReleaseSwapchainImagesEXT;
 
@@ -9545,9 +9550,13 @@ lvk::Result lvk::VulkanContext::growDescriptorPool(VulkanContext::DescriptorSet&
     };
     uint32_t numPoolSizes = 3;
     if (!immutableSamplers.empty()) {
+      // a combined image sampler of a multi-planar YCbCr format may consume several descriptors
+      const uint32_t maxCombinedImageSamplerDescriptorCount = config_.vulkanVersion >= VulkanVersion_1_4
+                                                                  ? vkPhysicalDeviceVulkan14Properties_.maxCombinedImageSamplerDescriptorCount
+                                                                  : vkMaintenance6Properties_.maxCombinedImageSamplerDescriptorCount;
       poolSizes[numPoolSizes++] = VkDescriptorPoolSize{
           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-          pimpl_->maxCombinedImageSamplerDescriptorCount_ * (workaround_noYcbcrSamplerArray_ ? 1u : maxTextures),
+          maxCombinedImageSamplerDescriptorCount * (workaround_noYcbcrSamplerArray_ ? 1u : maxTextures),
       };
     }
     if (has_KHR_acceleration_structure_) {

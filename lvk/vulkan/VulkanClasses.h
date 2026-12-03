@@ -630,7 +630,13 @@ class VulkanStagingDevice final {
                    VkFormat format,
                    const void* data,
                    uint32_t bufferRowLength);
-  void imageData3D(VulkanImage& image, const VkOffset3D& offset, const VkExtent3D& extent, VkFormat format, const void* data);
+  void imageData3D(VulkanImage& image,
+                   const VkOffset3D& offset,
+                   const VkExtent3D& extent,
+                   uint32_t baseMipLevel,
+                   uint32_t numMipLevels,
+                   VkFormat format,
+                   const void* data);
   void getImageData(VulkanImage& image,
                     const VkOffset3D& offset,
                     const VkExtent3D& extent,
@@ -1068,7 +1074,6 @@ class VulkanContext final : public IContext {
   bool has_KHR_cooperative_matrix_ = false;
   bool has_KHR_shared_presentable_image_ = false;
   bool has_KHR_present_mode_fifo_latest_ready_ = false;
-  bool has_KHR_maintenance6_ = false; // promoted to Vulkan 1.4
   bool has_KHR_fragment_shading_rate_ = false;
   bool has_EXT_fragment_density_map_ = false;
   bool has_EXT_fragment_density_map2_ = false;
