@@ -1,0 +1,109 @@
+#include "pathtracer.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+uint pcgLens(uint v) {
+  uint state = v * 747796405u + 2891336453u;
+  uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+bool lensRay(vec2 s, vec2 uLens, out vec3 origin, out vec3 dir, out float weight) {
+  CameraStateBuffer cam = pc.frame.f.cameraState;
+  origin = vec3(0.0);
+  dir = vec3(0.0, 0.0, 1.0);
+  weight = 0.0;
+  if (cam.s.valid == 0u) {
+    return false;
+  }
+  vec2 size = vec2(pc.frame.f.size);
+  float aspect = size.y / size.x;
+  float diagonal = pc.frame.f.filmDiagonal;
+  float x = sqrt(diagonal * diagonal / (1.0 + aspect * aspect));
+  vec2 extent = vec2(x, aspect * x);
+  vec2 p2 = mix(-0.5 * extent, 0.5 * extent, s);
+  vec3 pFilm = vec3(-p2.x, p2.y, 0.0);
+  float rFilm = length(pFilm.xy);
+  uint index = min(kPupilBounds - 1u, uint(rFilm / (0.5 * diagonal) * float(kPupilBounds)));
+  vec4 b = cam.s.pupil[index];
+  if (!(b.x <= b.z && b.y <= b.w)) {
+    return false;
+  }
+  float area = (b.z - b.x) * (b.w - b.y);
+  float sinTheta = rFilm != 0.0 ? pFilm.y / rFilm : 0.0;
+  float cosTheta = rFilm != 0.0 ? pFilm.x / rFilm : 1.0;
+  uint attempts = max(pc.frame.f.lensRetries, 1u);
+  uint seed = pcgLens(floatBitsToUint(uLens.x) ^ pcgLens(floatBitsToUint(uLens.y)));
+  vec3 d = vec3(0.0, 0.0, 1.0);
+  bool passed = false;
+  for (uint attempt = 0u; attempt < attempts && !passed; ++attempt) {
+    vec2 u = uLens;
+    if (attempt > 0u) {
+      seed = pcgLens(seed);
+      u.x = float(seed >> 8u) / 16777216.0;
+      seed = pcgLens(seed);
+      u.y = float(seed >> 8u) / 16777216.0;
+    }
+    vec2 pLens = mix(b.xy, b.zw, u);
+    vec3 pRear = vec3(cosTheta * pLens.x - sinTheta * pLens.y, sinTheta * pLens.x + cosTheta * pLens.y, cam.s.rearZ);
+    d = pRear - pFilm;
+    passed = traceLensesFromFilm(cam, pFilm, d, origin, dir);
+  }
+  if (!passed) {
+    return false;
+  }
+  if (pc.frame.f.lensRetries > 1u) {
+    area *= cam.s.pupilFraction[index];
+  }
+  float c = normalize(d).z;
+  float rear = cam.s.rearZ;
+  weight = c * c * c * c * area / (rear * rear);
+  dir = normalize(dir);
+  return weight > 0.0;
+}
+
+void main() {
+  uvec2 xy = gl_GlobalInvocationID.xy;
+  uvec2 size = pc.frame.f.size;
+  if (any(greaterThanEqual(xy, size))) {
+    return;
+  }
+  uint pixel = xy.y * size.x + xy.x;
+  PixelSampler ps = pixelSampler(xy, size, pathSampleIndex());
+  vec2 offset = vec2(0.5);
+  if (pc.frame.f.upscale != 0u) {
+    offset += pc.frame.f.jitter;
+    if (pc.frame.f.pixelFilter != 0u) {
+      offset += get2D(ps, kDimFilm) - 0.5;
+    }
+  } else if (pc.frame.f.frameJitter != 0u) {
+    offset += gaussianFilterOffset(pc.frame.f.jitter + 0.5);
+  } else if (pc.frame.f.noJitter == 0u) {
+    offset += gaussianFilterOffset(get2D(ps, kDimFilm));
+  }
+  vec2 s = (vec2(xy) + offset) / vec2(size);
+  vec3 forward = pc.frame.f.camForward.xyz;
+  vec3 right = pc.frame.f.camRight.xyz;
+  vec3 up = pc.frame.f.camUp.xyz;
+  vec3 origin = pc.frame.f.camPos.xyz;
+  vec3 dir;
+  float weight;
+  if (pc.frame.f.cameraModel == kCameraLens) {
+    vec3 o;
+    vec3 d;
+    if (!lensRay(s, get2D(ps, kDimLens), o, d, weight)) {
+      return;
+    }
+    origin += right * o.x + up * o.y + forward * o.z;
+    dir = normalize(right * d.x + up * d.y + forward * d.z);
+  } else {
+    vec2 ndc = s * 2.0 - 1.0;
+    float tanY = pc.frame.f.camPos.w;
+    float aspect = pc.frame.f.camForward.w;
+    dir = normalize(forward + right * (ndc.x * tanY * aspect) - up * (ndc.y * tanY));
+    weight = pc.frame.f.pinholeWeight;
+  }
+  uint slot = atomicAdd(pc.frame.f.counters.c.rays[0], 1u);
+  float share = weight / float(max(pc.pathPasses, 1u));
+  pc.frame.f.rays0.r[slot] = RayItem(origin, pixel, dir, 0u, vec4(share), 0.0, 0.0, 0u, 0.0, PathState(vec4(weight), vec4(1.0), vec3(0.0), 0u, vec2(0.0), floatBitsToUint(share), 0u), vec4(0.0), kCacheNone);
+}

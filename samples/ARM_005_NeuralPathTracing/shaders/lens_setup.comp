@@ -1,0 +1,93 @@
+#include "camera.glsl"
+
+layout(local_size_x = 1) in;
+
+layout(push_constant) uniform Push {
+  FloatBuffer prescription;
+  CameraStateBuffer cam;
+  uint count;
+  float fNumber;
+  float focusDistance;
+  float filmDiagonal;
+  uint autofocus;
+  uint pad;
+} pc;
+
+bool cardinalPoints(vec3 inO, vec3 inD, vec3 outO, vec3 outD, out float pz, out float fz) {
+  pz = 0.0;
+  fz = 0.0;
+  if (outD.x == 0.0) {
+    return false;
+  }
+  float tf = -outO.x / outD.x;
+  fz = -(outO.z + tf * outD.z);
+  float tp = (inO.x - outO.x) / outD.x;
+  pz = -(outO.z + tp * outD.z);
+  return true;
+}
+
+bool thickLens(float x, out vec2 pz, out vec2 fz, out float stopHeight) {
+  pz = vec2(0.0);
+  fz = vec2(0.0);
+  vec3 o;
+  vec3 d;
+  vec3 sceneO = vec3(x, 0.0, pc.cam.s.frontZ + 1.0);
+  vec3 sceneD = vec3(0.0, 0.0, -1.0);
+  if (!traceLensesFromScene(pc.cam, sceneO, sceneD, o, d, stopHeight) || !cardinalPoints(sceneO, sceneD, o, d, pz.x, fz.x)) {
+    return false;
+  }
+  vec3 filmO = vec3(x, 0.0, pc.cam.s.rearZ - 1.0);
+  vec3 filmD = vec3(0.0, 0.0, 1.0);
+  return traceLensesFromFilm(pc.cam, filmO, filmD, o, d) && cardinalPoints(filmO, filmD, o, d, pz.y, fz.y);
+}
+
+void main() {
+  uint n = min(pc.count, kMaxLensElements);
+  pc.cam.s.numElements = n;
+  pc.cam.s.valid = 0u;
+  float frontZ = 0.0;
+  uint stop = n;
+  for (uint i = 0u; i < n; ++i) {
+    vec4 e = vec4(pc.prescription.f[4u * i] / 1000.0, pc.prescription.f[4u * i + 1u] / 1000.0,
+                  pc.prescription.f[4u * i + 2u], pc.prescription.f[4u * i + 3u] / 2000.0);
+    stop = e.x == 0.0 ? i : stop;
+    pc.cam.s.elements[i] = e;
+    frontZ += e.y;
+  }
+  if (n == 0u || stop == n) {
+    return;
+  }
+  pc.cam.s.frontZ = frontZ;
+  pc.cam.s.rearZ = pc.cam.s.elements[n - 1u].y;
+
+  float x = 0.001 * pc.filmDiagonal;
+  vec2 pz;
+  vec2 fz;
+  float stopHeight;
+  if (!thickLens(x, pz, fz, stopHeight) || stopHeight <= 0.0) {
+    return;
+  }
+  float f = fz.x - pz.x;
+  float maxStop = pc.cam.s.elements[stop].w;
+  float stopRadius = clamp(stopHeight / x * f / (2.0 * max(pc.fNumber, 0.5)), 1.0e-5, maxStop);
+  pc.cam.s.elements[stop].w = stopRadius;
+  pc.cam.s.stopRadius = stopRadius;
+  pc.cam.s.focalLength = f;
+
+  float distance = pc.focusDistance;
+  if (pc.autofocus != 0u && pc.cam.s.focusMeasured > 0.0) {
+    distance = pc.cam.s.focusMeasured;
+  }
+  float z = -max(distance, 1.0e-3);
+  float c = (pz.y - z - pz.x) * (pz.y - z - 4.0 * f - pz.x);
+  if (c <= 0.0) {
+    z = -1.0e4;
+    c = (pz.y - z - pz.x) * (pz.y - z - 4.0 * f - pz.x);
+  }
+  float delta = 0.5 * (pz.y - z + pz.x - sqrt(max(c, 0.0)));
+  float rear = pc.cam.s.elements[n - 1u].y + delta;
+  pc.cam.s.elements[n - 1u].y = rear;
+  pc.cam.s.rearZ = rear;
+  pc.cam.s.frontZ = frontZ + delta;
+  pc.cam.s.valid = rear > 0.0 ? 1u : 0u;
+}

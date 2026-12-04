@@ -1,0 +1,82 @@
+#include "sky.glsl"
+
+layout(local_size_x = 16) in;
+
+layout(push_constant) uniform Push {
+  FloatBuffer data;
+  SkyStateBuffer sky;
+  float turbidity;
+  float albedo;
+  float elevation;
+  float azimuth;
+} pc;
+
+float bezier(uint offset, uint stride, float e) {
+  float u = 1.0 - e;
+  return pow(u, 5.0) * pc.data.f[offset] +
+         5.0 * pow(u, 4.0) * e * pc.data.f[offset + stride] +
+         10.0 * pow(u, 3.0) * e * e * pc.data.f[offset + 2u * stride] +
+         10.0 * u * u * pow(e, 3.0) * pc.data.f[offset + 3u * stride] +
+         5.0 * u * pow(e, 4.0) * pc.data.f[offset + 4u * stride] +
+         pow(e, 5.0) * pc.data.f[offset + 5u * stride];
+}
+
+float cooked(uint base, uint index, uint stride, uint block, float turbidity, float albedo, float e) {
+  uint t = uint(turbidity);
+  float rem = turbidity - float(t);
+  float value = (1.0 - albedo) * (1.0 - rem) * bezier(base + block * (t - 1u) + index, stride, e);
+  value += albedo * (1.0 - rem) * bezier(base + block * 10u + block * (t - 1u) + index, stride, e);
+  if (t == 10u) {
+    return value;
+  }
+  value += (1.0 - albedo) * rem * bezier(base + block * t + index, stride, e);
+  value += albedo * rem * bezier(base + block * 10u + block * t + index, stride, e);
+  return value;
+}
+
+float solarInternal(uint band, uint turbidity, float elevation) {
+  const uint pieces = 45u;
+  const uint order = 4u;
+  uint pos = min(uint(pow(2.0 * max(elevation, 0.0) / kPi, 1.0 / 3.0) * float(pieces)), pieces - 1u);
+  float breakX = pow(float(pos) / float(pieces), 3.0) * (kPi * 0.5);
+  uint coefs = kSolarOffset + band * kSolarCount + order * pieces * turbidity + order * (pos + 1u) - 1u;
+  float x = elevation - breakX;
+  float xExp = 1.0;
+  float res = 0.0;
+  for (uint i = 0u; i < order; ++i) {
+    res += xExp * pc.data.f[coefs - i];
+    xExp *= x;
+  }
+  return res;
+}
+
+void main() {
+  uint band = gl_LocalInvocationID.x;
+  float turbidity = clamp(pc.turbidity, 1.0, 10.0);
+  float albedo = clamp(pc.albedo, 0.0, 1.0);
+  float elevation = clamp(pc.elevation, 0.0, 0.5 * kPi);
+  float e = pow(elevation / (0.5 * kPi), 1.0 / 3.0);
+  if (band < kSkyBands) {
+    for (uint i = 0u; i < 9u; ++i) {
+      pc.sky.s.configs[band * 9u + i] = cooked(band * kSkyParameterCount, i, 9u, 54u, turbidity, albedo, e);
+    }
+    pc.sky.s.radiances[band] = cooked(kSkyRadianceOffset + band * kSkyRadianceCount, 0u, 1u, 6u, turbidity, albedo, e);
+    int low = int(turbidity) - 1;
+    float frac = turbidity - float(low + 1);
+    if (low == 9) {
+      low = 8;
+      frac = 1.0;
+    }
+    pc.sky.s.sun[band] = mix(solarInternal(band, uint(low), elevation), solarInternal(band, uint(low + 1), elevation), frac);
+    for (uint i = 0u; i < kLimbCount; ++i) {
+      pc.sky.s.limb[band * kLimbCount + i] = pc.data.f[kLimbOffset + band * kLimbCount + i];
+    }
+  }
+  if (band == 0u) {
+    float ce = cos(pc.elevation);
+    pc.sky.s.sunDir = vec4(ce * cos(pc.azimuth), sin(pc.elevation), ce * sin(pc.azimuth), cos(kSolarRadius));
+    pc.sky.s.elevation = pc.elevation;
+    pc.sky.s.turbidity = turbidity;
+    pc.sky.s.sunVisible = pc.elevation > -kSolarRadius ? 1u : 0u;
+  }
+}

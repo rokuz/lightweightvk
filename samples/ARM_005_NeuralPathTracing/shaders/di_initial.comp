@@ -1,0 +1,193 @@
+#include "restir_di.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+struct CandidateCounts {
+  uint environment;
+  uint triangles;
+};
+
+CandidateCounts candidateCounts(uint count, vec3 p) {
+  vec3 probabilities = reservoirSelectProbabilities();
+  bool environment = probabilities.y > 0.0;
+  bool triangles = probabilities.z > 0.0 && pc.frame.f.numTriangles > 0u;
+  uint env = 0u;
+  if (environment && triangles) {
+    env = count < 2u ? 0u : (portalsActive(p) ? 1u : clamp(uint(round(float(count) * probabilities.y)), 1u, count - 1u));
+  } else if (environment) {
+    env = count;
+  }
+  return CandidateCounts(env, triangles ? count - env : 0u);
+}
+
+bool sampleCandidate(inout Rng rng, ShadingPoint sp, CandidateCounts counts, uint index, out uint light, out vec3 data, out float sourcePdf) {
+  float uc = rngNext(rng);
+  vec2 u = vec2(rngNext(rng), rngNext(rng));
+  light = kLightNone;
+  data = vec3(0.0);
+  sourcePdf = 0.0;
+  if (index < counts.environment) {
+    float pdfDir;
+    data = environmentDirectionSample(pc.frame.f.envPyramidFull, sp.s.p, uc, u, pdfDir);
+    sourcePdf = float(counts.environment) * pdfDir;
+    light = kLightEnvironment << 30u;
+    return sourcePdf > 0.0;
+  }
+  if (index >= counts.environment + counts.triangles) {
+    return false;
+  }
+  uint tri;
+  float pick;
+  if (!sampleTriangleTree(sp.s.p, sp.s.ns, min(uc, kOneMinusEpsilon), tri, pick)) {
+    return false;
+  }
+  TriangleData d = fetchTriangle(tri);
+  vec3 p0 = vertexPosition(d.v0);
+  float area = 0.5 * length(cross(vertexPosition(d.v1) - p0, vertexPosition(d.v2) - p0));
+  if (pick <= 0.0 || area <= 0.0) {
+    return false;
+  }
+  vec3 b = sampleUniformTriangle(u);
+  light = (kLightTriangle << 30u) | tri;
+  data = vec3(b.y, b.z, 0.0);
+  sourcePdf = float(counts.triangles) * pick / area;
+  return true;
+}
+
+float lightSourcePdf(ShadingPoint sp, CandidateCounts counts, uint light, vec3 data) {
+  uint type = light >> 30u;
+  if (type == kLightEnvironment) {
+    return counts.environment > 0u ? float(counts.environment) * environmentDirectionPdf(pc.frame.f.envPyramidFull, sp.s.p, data) : 0.0;
+  }
+  if (type != kLightTriangle || counts.triangles == 0u) {
+    return 0.0;
+  }
+  uint tri = light & 0x3FFFFFFFu;
+  TriangleData d = fetchTriangle(tri);
+  vec3 p0 = vertexPosition(d.v0);
+  float area = 0.5 * length(cross(vertexPosition(d.v1) - p0, vertexPosition(d.v2) - p0));
+  return area > 0.0 ? float(counts.triangles) * triangleTreePmf(tri, sp.s.p, sp.s.ns) / area : 0.0;
+}
+
+float bsdfSourcePdf(ShadingPoint sp, LightEval le) {
+  if (!facesLight(sp.bsdf, le.wi, sp.s.ng)) {
+    return 0.0;
+  }
+  vec3 wiLocal = vec3(dot(le.wi, sp.t), dot(le.wi, sp.b), dot(le.wi, sp.s.ns));
+  float pdf;
+  bsdfEval(sp.bsdf, sp.woLocal, wiLocal, pdf);
+  return le.distant ? pdf : pdf * le.G;
+}
+
+bool traceFirstHit(vec3 origin, vec3 dir, out uint tri, out vec2 bary) {
+  rayQueryEXT rq;
+  rayQueryInitializeBindless(rq, pc.frame.f.tlas, gl_RayFlagsNoneEXT, 0xFFu, origin, 0.0, dir, 1.0e30);
+  while (rayQueryProceedEXT(rq)) {
+    if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT && candidateTransmittance(rq) <= 0.0) {
+      rayQueryConfirmIntersectionEXT(rq);
+    }
+  }
+  tri = 0u;
+  bary = vec2(0.0);
+  if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+    return false;
+  }
+  tri = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true) + rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+  bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+  return true;
+}
+
+void main() {
+  uvec2 xy = gl_GlobalInvocationID.xy;
+  uvec2 size = pc.frame.f.size;
+  if (any(greaterThanEqual(xy, size))) {
+    return;
+  }
+  uint pixel = xy.y * size.x + xy.x;
+  RestirConstantsBuffer rc = pc.frame.f.restir;
+  PrimarySurface ps = rc.c.surfaceCur.s[pixel];
+  Reservoir r = emptyReservoir();
+  if (!validSurface(ps)) {
+    rc.c.initial.r[pixel] = r;
+    return;
+  }
+  ShadingPoint sp = shadingPoint(ps);
+  Rng rng = makeRng(pixel, 1u);
+  float wSum = 0.0;
+  float chosenTarget = 0.0;
+  uint count = max(rc.c.candidates, 1u);
+  CandidateCounts counts = candidateCounts(count, sp.s.p);
+  float bsdfCount = 1.0;
+  for (uint i = 0u; i < count; ++i) {
+    uint light;
+    vec3 data;
+    float pdf;
+    if (!sampleCandidate(rng, sp, counts, i, light, data, pdf) || pdf <= 0.0) {
+      continue;
+    }
+    LightEval le;
+    if (!evalLight(light, data, sp.s.p, le)) {
+      continue;
+    }
+    float target = targetNoVisibility(sp, le);
+    float w = target / (pdf + bsdfCount * bsdfSourcePdf(sp, le));
+    if (!(w > 0.0) || isinf(w)) {
+      continue;
+    }
+    wSum += w;
+    if (rngNext(rng) * wSum < w) {
+      r.light = light;
+      r.data = data;
+      chosenTarget = target;
+    }
+  }
+  BsdfSample bs = bsdfSample(sp.bsdf, sp.woLocal, rngNext(rng), vec2(rngNext(rng), rngNext(rng)));
+  vec3 wi = normalize(sp.t * bs.wi.x + sp.b * bs.wi.y + sp.s.ns * bs.wi.z);
+  if (bs.valid && !bs.specular && facesLight(sp.bsdf, wi, sp.s.ng)) {
+    uint hitTri;
+    vec2 hitBary;
+    uint lights[2];
+    vec3 datas[2];
+    uint n = 0u;
+    if (traceFirstHit(offsetRayOrigin(sp.s.p, sp.s.pError, sp.s.ng, wi), wi, hitTri, hitBary)) {
+      TriangleData d = fetchTriangle(hitTri);
+      vec3 b = vec3(1.0 - hitBary.x - hitBary.y, hitBary.x, hitBary.y);
+      if (max(max(emissionRgb(d.material, interpolateUv(d, b)).r, emissionRgb(d.material, interpolateUv(d, b)).g), emissionRgb(d.material, interpolateUv(d, b)).b) > 0.0) {
+        lights[n] = (kLightTriangle << 30u) | hitTri;
+        datas[n] = vec3(hitBary, 0.0);
+        ++n;
+      }
+    } else {
+      lights[n] = kLightEnvironment << 30u;
+      datas[n] = wi;
+      ++n;
+    }
+    for (uint j = 0u; j < n; ++j) {
+      LightEval le;
+      if (!evalLight(lights[j], datas[j], sp.s.p, le)) {
+        continue;
+      }
+      float target = targetNoVisibility(sp, le);
+      float w = target / (lightSourcePdf(sp, counts, lights[j], datas[j]) + bsdfCount * bsdfSourcePdf(sp, le));
+      if (!(w > 0.0) || isinf(w)) {
+        continue;
+      }
+      wSum += w;
+      if (rngNext(rng) * wSum < w) {
+        r.light = lights[j];
+        r.data = datas[j];
+        chosenTarget = target;
+      }
+    }
+  }
+  r.M = 1.0;
+  if (r.light != kLightNone && chosenTarget > 0.0) {
+    LightEval le;
+    if (evalLight(r.light, r.data, sp.s.p, le)) {
+      r.T = visibility(sp, le);
+    }
+    r.W = r.T > 0.0 ? wSum / chosenTarget : 0.0;
+    r.p = chosenTarget * r.T;
+  }
+  rc.c.initial.r[pixel] = r;
+}

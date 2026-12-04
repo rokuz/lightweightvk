@@ -1,0 +1,2 @@
+#define WAVEFRONT_RAY_QUERY_TRACE 1
+#include "queue_args.comp"

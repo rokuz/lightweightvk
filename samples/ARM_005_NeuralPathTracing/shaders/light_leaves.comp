@@ -1,0 +1,62 @@
+#include "lighttree.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform Push {
+  Vertices vertices;
+  Indices indices;
+  Materials materials;
+  MaterialParamsBuffer params;
+  UintBuffer lights;
+  LightNodes leaves;
+  UintBuffer bounds;
+  uint count;
+  float sceneScale;
+  uint linearSampler;
+  uint pad;
+} pc;
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.count) {
+    return;
+  }
+  uint tri = pc.lights.u[i];
+  Vertex v0 = pc.vertices.v[pc.indices.i[3u * tri]];
+  Vertex v1 = pc.vertices.v[pc.indices.i[3u * tri + 1u]];
+  Vertex v2 = pc.vertices.v[pc.indices.i[3u * tri + 2u]];
+  uint mtl = uint(v0.mtlIndex);
+  MaterialParams p = pc.params.m[mtl];
+  Material m = pc.materials.m[mtl];
+  vec3 p0 = vec3(v0.x, v0.y, v0.z) * pc.sceneScale;
+  vec3 p1 = vec3(v1.x, v1.y, v1.z) * pc.sceneScale;
+  vec3 p2 = vec3(v2.x, v2.y, v2.z) * pc.sceneScale;
+  vec3 ng = cross(p1 - p0, p2 - p0);
+  float area = 0.5 * length(ng);
+  vec3 e = p.emission.rgb;
+  if (m.texEmissive != 0u) {
+    vec2 uv0 = unpackHalf2x16(v0.uv);
+    vec2 uv1 = unpackHalf2x16(v1.uv);
+    vec2 uv2 = unpackHalf2x16(v2.uv);
+    e *= averageTriangleEmission(m, pc.linearSampler, uv0, uv1, uv2);
+    e = max(e, vec3(1.0e-3 * luminance(p.emission.rgb)));
+  }
+  LightNode node = emptyLightNode();
+  if (area > 0.0 && max(max(e.r, e.g), e.b) > 0.0) {
+    node.bmin = min(p0, min(p1, p2));
+    node.bmax = max(p0, max(p1, p2));
+    node.phi = 2.0 * kPi * area * luminance(e);
+    node.w = normalize(ng);
+    node.cosThetaO = 1.0;
+    node.cosThetaE = 0.0;
+    node.twoSided = 1u;
+    vec3 c = (p0 + p1 + p2) / 3.0;
+    atomicMin(pc.bounds.u[0], orderedFloat(c.x));
+    atomicMin(pc.bounds.u[1], orderedFloat(c.y));
+    atomicMin(pc.bounds.u[2], orderedFloat(c.z));
+    atomicMax(pc.bounds.u[3], orderedFloat(c.x));
+    atomicMax(pc.bounds.u[4], orderedFloat(c.y));
+    atomicMax(pc.bounds.u[5], orderedFloat(c.z));
+  }
+  pc.leaves.n[i] = node;
+}

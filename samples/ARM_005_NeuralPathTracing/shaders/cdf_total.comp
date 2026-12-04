@@ -1,0 +1,14 @@
+#include "common.glsl"
+
+layout(local_size_x = 1) in;
+
+layout(push_constant) uniform Push {
+  FloatBuffer data;
+  LightStatsBuffer stats;
+  uint count;
+  uint pad;
+} pc;
+
+void main() {
+  pc.stats.s.totalPower = pc.count > 0u ? pc.data.f[pc.count - 1u] : 0.0;
+}

@@ -1,0 +1,15 @@
+#include "wavefront.glsl"
+
+hitAttributeEXT vec2 attribs;
+
+void main() {
+  uint tri = uint(gl_InstanceCustomIndexEXT) + uint(gl_PrimitiveID);
+  TriangleData d = fetchTriangle(tri);
+  if ((pc.frame.f.params.m[d.material].flags & kMaterialGlass) != 0u) {
+    return;
+  }
+  vec3 b = vec3(1.0 - attribs.x - attribs.y, attribs.x, attribs.y);
+  if (materialAlpha(pc.frame.f.materials.m[d.material], interpolateUv(d, b)) < 0.5) {
+    ignoreIntersectionEXT;
+  }
+}

@@ -1,0 +1,190 @@
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+struct OmmTriangle {
+  uint dataOffset;
+  uint16_t subdivisionLevel;
+  uint16_t format;
+};
+
+layout(scalar, buffer_reference) buffer OmmTriangles { OmmTriangle t[]; };
+layout(scalar, buffer_reference) buffer OmmIndices { int i[]; };
+
+layout(push_constant) uniform Push {
+  Vertices vertices;
+  Indices indices;
+  Materials materials;
+  UintBuffer data;
+  OmmTriangles triangles;
+  OmmIndices ommIndices;
+  MaterialParamsBuffer params;
+  uint firstTriangle;
+  uint numTriangles;
+  uint groupsX;
+  uint useUvSet;
+} pc;
+
+const uint kLevel = 4u;
+const uint kMicroTriangles = 256u;
+const uint kWords = 16u;
+
+shared uint sWords[kWords];
+shared uint sStates[4];
+
+uint gAlphaTexture;
+uint gAlphaChannel;
+ivec2 gSize;
+
+int fetchAlpha(ivec2 xy) {
+  vec4 t = texelFetchBindless2D(gAlphaTexture, xy, 0);
+  return int(round((gAlphaChannel == 0u ? t.r : t.a) * 255.0));
+}
+
+float sampleAlpha(vec2 uv) {
+  if (gAlphaTexture == 0u) {
+    return 1.0;
+  }
+  uv.x = abs(uv.x - 0.5) > 0.5 ? uv.x - floor(uv.x) : uv.x;
+  uv.y = abs(uv.y - 0.5) > 0.5 ? uv.y - floor(uv.y) : uv.y;
+  int uf = int(uv.x * float(gSize.x * 256) - 127.5);
+  int vf = int(uv.y * float(gSize.y * 256) - 127.5);
+  uf = max(uf, 0);
+  vf = max(vf, 0);
+  int x = uf >> 8;
+  int y = vf >> 8;
+  int rx = uf & 255;
+  int ry = vf & 255;
+  if (x >= gSize.x || y >= gSize.y) {
+    return 0.0;
+  }
+  int x1 = x + 1 < gSize.x ? x + 1 : x;
+  int y1 = y + 1 < gSize.y ? y + 1 : y;
+  int a00 = fetchAlpha(ivec2(x, y));
+  int a10 = fetchAlpha(ivec2(x1, y));
+  int a01 = fetchAlpha(ivec2(x, y1));
+  int a11 = fetchAlpha(ivec2(x1, y1));
+  int ax0 = a00 * 256 + (a10 - a00) * rx;
+  int ax1 = a01 * 256 + (a11 - a01) * rx;
+  int axy = ax0 * 256 + (ax1 - ax0) * ry;
+  return float(axy) * (1.0 / (255.0 * 65536.0));
+}
+
+uint rasterizeEdge(vec2 a, vec2 b, int edgeres) {
+  float step = 1.0 / float(edgeres + 1);
+  vec2 d = (b - a) * step;
+  vec2 p = a;
+  uint mask = 0u;
+  uint count = 0u;
+  for (int i = 0; i < edgeres; ++i) {
+    p += d;
+    bool on = sampleAlpha(p) >= 0.5;
+    mask |= uint(on) << uint(i);
+    count += uint(on);
+  }
+  return mask | (count << 16u);
+}
+
+uint microState(vec2 c0, vec2 c1, vec2 c2, int edgeres) {
+  float a0 = sampleAlpha(c0);
+  float a1 = sampleAlpha(c1);
+  float a2 = sampleAlpha(c2);
+  float ac = sampleAlpha((c0 + c1 + c2) * (1.0 / 3.0));
+  uint e0 = 0u;
+  uint e1 = 0u;
+  uint e2 = 0u;
+  float coverage = (a0 + a1 + a2) * 0.12 + ac * 0.64;
+  if (edgeres > 0) {
+    e0 = rasterizeEdge(c0, c1, edgeres);
+    e1 = rasterizeEdge(c1, c2, edgeres);
+    e2 = rasterizeEdge(c2, c0, edgeres);
+    float edgescale = 1.0 / float(edgeres);
+    coverage = ac * 0.22 + float((e0 >> 16u) + (e1 >> 16u) + (e2 >> 16u)) * edgescale * 0.23 + (a0 + a1 + a2) * 0.03;
+  }
+  bool transp = a0 < 0.5 && a1 < 0.5 && a2 < 0.5 && ac < 0.5;
+  bool opaque = a0 > 0.5 && a1 > 0.5 && a2 > 0.5 && ac > 0.5;
+  uint unknown = 2u + uint(coverage >= 0.5);
+  uint state = (transp || opaque) ? uint(opaque) : unknown;
+  if (edgeres > 0 && (transp || opaque)) {
+    uint expected = opaque ? (1u << uint(edgeres)) - 1u : 0u;
+    bool ok = (e0 & 0xFFFFu) == expected && (e1 & 0xFFFFu) == expected && (e2 & 0xFFFFu) == expected;
+    state = ok ? state : unknown;
+  }
+  return state;
+}
+
+void main() {
+  uint local = gl_WorkGroupID.y * pc.groupsX + gl_WorkGroupID.x;
+  if (local >= pc.numTriangles) {
+    return;
+  }
+  uint t = gl_LocalInvocationID.x;
+  if (t < kWords) {
+    sWords[t] = 0u;
+  }
+  if (t < 4u) {
+    sStates[t] = 0u;
+  }
+  barrier();
+
+  uint tri = pc.firstTriangle + local;
+  Vertex v0 = pc.vertices.v[pc.indices.i[3u * tri]];
+  Vertex v1 = pc.vertices.v[pc.indices.i[3u * tri + 1u]];
+  Vertex v2 = pc.vertices.v[pc.indices.i[3u * tri + 2u]];
+  Material m = pc.materials.m[uint(v0.mtlIndex)];
+  gAlphaTexture = m.texAlpha != 0u ? m.texAlpha : m.texDiffuse;
+  gAlphaChannel = m.texAlpha != 0u ? 0u : 1u;
+  gSize = gAlphaTexture != 0u ? textureBindlessSize2D(gAlphaTexture) : ivec2(1);
+
+  vec2 c0 = unpackHalf2x16(v0.uv);
+  vec2 c1 = unpackHalf2x16(v1.uv);
+  vec2 c2 = unpackHalf2x16(v2.uv);
+  float uvArea = abs((c1.x - c0.x) * (c2.y - c0.y) - (c2.x - c0.x) * (c1.y - c0.y)) * 0.5 * float(gSize.x) * float(gSize.y);
+  float uvEdge = sqrt(uvArea) / float(1u << kLevel);
+  int edgeres = clamp(int(uvEdge * 0.75), 0, 7);
+
+  for (int level = int(kLevel) - 1; level >= 0; --level) {
+    uint digit = (t >> (2u * uint(level))) & 3u;
+    vec2 c01 = (c0 + c1) * 0.5;
+    vec2 c12 = (c1 + c2) * 0.5;
+    vec2 c20 = (c2 + c0) * 0.5;
+    if (digit == 0u) {
+      c1 = c01;
+      c2 = c20;
+    } else if (digit == 1u) {
+      vec2 a = c20;
+      vec2 b = c12;
+      c2 = c01;
+      c0 = a;
+      c1 = b;
+    } else if (digit == 2u) {
+      c0 = c01;
+      c2 = c12;
+    } else {
+      c0 = c12;
+      c1 = c20;
+    }
+  }
+
+  uint state = microState(c0, c1, c2, edgeres);
+  atomicOr(sWords[t / 16u], state << ((t % 16u) * 2u));
+  atomicOr(sStates[state], 1u);
+  barrier();
+
+  if (t < kWords) {
+    pc.data.u[local * kWords + t] = sWords[t];
+  }
+  if (t == 0u) {
+    pc.triangles.t[local] = OmmTriangle(local * kWords * 4u, uint16_t(kLevel), uint16_t(2u));
+    uint distinct = sStates[0] + sStates[1] + sStates[2] + sStates[3];
+    int index = int(local);
+    if (distinct == 1u) {
+      uint only = sStates[0] != 0u ? 0u : (sStates[1] != 0u ? 1u : (sStates[2] != 0u ? 2u : 3u));
+      index = -1 - int(only);
+    }
+    if ((pc.params.m[uint(v0.mtlIndex)].flags & 2u) != 0u) {
+      index = -4;
+    }
+    pc.ommIndices.i[tri] = index;
+  }
+}

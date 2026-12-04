@@ -1,0 +1,46 @@
+#extension GL_EXT_ray_query : require
+
+#include "portal_map.glsl"
+#include "restir_di.glsl"
+
+layout(local_size_x = 64) in;
+
+float probeRandom(uint i, uint salt) {
+  return float(cacheMix(cacheMix(cacheMix(0x1b873593u, i), pc.frame.f.cacheFrame), salt) >> 8u) / 16777216.0;
+}
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.frame.f.mapProbeCount) {
+    return;
+  }
+  pc.frame.f.mapProbes.v[i] = vec4(0.0, 0.0, 0.0, -1.0);
+  uint entries = pc.frame.f.mapTexelCount * kMapBins;
+  uint e = (pc.frame.f.mapProbeBase + i) % entries;
+  uint texel = e / kMapBins;
+  PortalTexel tx = pc.frame.f.mapTexels.t[texel];
+  PortalMapGroup g = pc.frame.f.mapGroups.g[tx.group];
+  PortalGroup pg = pc.frame.f.portalGroups.g[tx.group];
+  vec3 y = tx.corner;
+  bool found = false;
+  for (uint a = 0u; a < 4u && !found; ++a) {
+    y = tx.corner + (g.u * probeRandom(i, 2u * a) + g.v * probeRandom(i, 2u * a + 1u)) * g.texel;
+    found = portalGroupContains(pg, y);
+  }
+  if (!found) {
+    return;
+  }
+  vec3 dir = mapBinDirection(g, e % kMapBins, vec2(probeRandom(i, 11u), probeRandom(i, 12u)));
+  if (dot(dir, g.outward) <= 1.0e-4) {
+    return;
+  }
+  if (traceTransmittance(y + g.outward * 1.0e-3, -dir, 0.25) <= 0.0) {
+    return;
+  }
+  uint slot = atomicAdd(pc.frame.f.counters.c.rays[0], 1u);
+  if (slot >= pc.frame.f.rayCapacity) {
+    return;
+  }
+  pc.frame.f.mapProbes.v[i] = vec4(0.0, 0.0, 0.0, float(e));
+  pc.frame.f.rays0.r[slot] = RayItem(y + g.outward * 1.0e-3, kProbePixel | i, dir, 1u, vec4(1.0), 0.0, 0.0, 0u, 0.0, PathState(vec4(1.0), vec4(1.0), vec3(0.0), 0u, vec2(0.0), floatBitsToUint(1.0), 0u), vec4(0.0), kCacheNone);
+}

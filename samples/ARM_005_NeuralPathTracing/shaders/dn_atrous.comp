@@ -1,0 +1,74 @@
+#include "denoise.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const float kSpecularReach = 64.0;
+const float kMinSpecularRoughness = 0.02;
+
+float guideLuminance(DenoiseConstantsBuffer dc, uint i) {
+  return dc.c.guide.v[i * 2u + denoiseChannel()];
+}
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (!inside(p)) {
+    return;
+  }
+  DenoiseConstantsBuffer dc = pc.frame.f.denoise;
+  uint iteration = pc.wave;
+  int step = 1 << iteration;
+  Vec4Buffer src = (iteration & 1u) == 0u ? channelPong(dc) : channelPing(dc);
+  Vec4Buffer dst = (iteration & 1u) == 0u ? channelPing(dc) : channelPong(dc);
+  uint i = pixelIndex(p);
+  FilterSample g = loadCenterFilterSample(dc, i);
+  vec4 center = src.v[i];
+  if (g.valid == 0u) {
+    dst.v[i] = center;
+    return;
+  }
+  float phiNormal = channelPhiNormal(dc.c.gCur.g[i]);
+  float specularReach = denoiseChannel() == 0u ? 1.0e9 : kSpecularReach * max(roughnessOf(dc.c.gCur.g[i]), kMinSpecularRoughness);
+  float blurredVariance = 0.0;
+  float vw = 0.0;
+  for (int y = -1; y <= 1; ++y) {
+    for (int x = -1; x <= 1; ++x) {
+      ivec2 q = p + ivec2(x, y);
+      if (inside(q)) {
+        float k = (x == 0 ? 0.5 : 0.25) * (y == 0 ? 0.5 : 0.25);
+        blurredVariance += src.v[pixelIndex(q)].w * k;
+        vw += k;
+      }
+    }
+  }
+  float sigma = sqrt(max(blurredVariance / vw, 0.0));
+  float centerLum = guideLuminance(dc, i);
+  const float kernel[3] = float[3](3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0);
+  vec3 color = vec3(0.0);
+  float variance = 0.0;
+  float weightSum = 0.0;
+  for (int y = -2; y <= 2; ++y) {
+    for (int x = -2; x <= 2; ++x) {
+      ivec2 q = p + ivec2(x, y) * step;
+      if (!inside(q)) {
+        continue;
+      }
+      uint j = pixelIndex(q);
+      vec4 s = src.v[j];
+      if (!finite(s)) {
+        continue;
+      }
+      float k = kernel[abs(x)] * kernel[abs(y)];
+      float distancePixels = length(vec2(x, y)) * float(step);
+      float w = (x == 0 && y == 0) ? k : k * edgeWeight(g, loadFilterSample(dc, j), distancePixels, centerLum, guideLuminance(dc, j), sigma, phiNormal) * exp(-distancePixels / specularReach);
+      if (!(w >= 0.0) || isinf(w)) {
+        continue;
+      }
+      color += s.rgb * w;
+      variance += s.w * w * w;
+      weightSum += w;
+    }
+  }
+  color = weightSum > 0.0 ? color / weightSum : finiteOrZero(center.rgb);
+  variance = weightSum > 0.0 ? variance / (weightSum * weightSum) : 0.0;
+  dst.v[i] = vec4(color, variance);
+}

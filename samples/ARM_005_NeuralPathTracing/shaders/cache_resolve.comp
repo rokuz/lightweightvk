@@ -1,0 +1,43 @@
+#include "wavefront.glsl"
+
+layout(local_size_x = 256) in;
+
+const float kCacheMaxWeight = 256.0;
+const uint kCacheStaleFrames = 120u;
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.frame.f.cacheCapacity) {
+    return;
+  }
+  UintBuffer keys = pc.frame.f.cacheKeys;
+  if (keys.u[i] == 0u) {
+    return;
+  }
+  CacheAccumBuffer accum = CacheAccumBuffer(pc.frame.f.cacheAccum);
+  bool touched = false;
+  for (uint channel = 0u; channel < 2u; ++channel) {
+    uint base = i * 8u + channel * 4u;
+    uint64_t count = accum.v[base + 3u];
+    if (count == uint64_t(0)) {
+      continue;
+    }
+    touched = true;
+    float n = float(count);
+    vec3 mean = vec3(float(accum.v[base]), float(accum.v[base + 1u]), float(accum.v[base + 2u])) / (kCacheScale * n);
+    vec4 r = pc.frame.f.cacheResolved.v[i * 2u + channel];
+    float w = min(r.w, kCacheMaxWeight);
+    pc.frame.f.cacheResolved.v[i * 2u + channel] = vec4(mix(r.rgb, mean, n / (w + n)), min(r.w + n, kCacheMaxWeight));
+    accum.v[base] = uint64_t(0);
+    accum.v[base + 1u] = uint64_t(0);
+    accum.v[base + 2u] = uint64_t(0);
+    accum.v[base + 3u] = uint64_t(0);
+  }
+  if (touched) {
+    pc.frame.f.cacheFrames.u[i] = pc.frame.f.cacheFrame;
+  } else if (pc.frame.f.cacheFrame - pc.frame.f.cacheFrames.u[i] > kCacheStaleFrames) {
+    keys.u[i] = 0u;
+    pc.frame.f.cacheResolved.v[i * 2u] = vec4(0.0);
+    pc.frame.f.cacheResolved.v[i * 2u + 1u] = vec4(0.0);
+  }
+}

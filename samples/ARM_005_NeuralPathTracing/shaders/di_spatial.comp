@@ -1,0 +1,92 @@
+#include "restir_di.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+  uvec2 xy = gl_GlobalInvocationID.xy;
+  uvec2 size = pc.frame.f.size;
+  if (any(greaterThanEqual(xy, size))) {
+    return;
+  }
+  uint pixel = xy.y * size.x + xy.x;
+  RestirConstantsBuffer rc = pc.frame.f.restir;
+  Reservoir canonical = rc.c.temporal.r[pixel];
+  PrimarySurface ps = rc.c.surfaceCur.s[pixel];
+  if (!validSurface(ps) || rc.c.neighbors == 0u) {
+    rc.c.finalCur.r[pixel] = canonical;
+    return;
+  }
+  ShadingPoint sp = shadingPoint(ps);
+  float depth = distance(sp.s.p, pc.frame.f.camPos.xyz);
+  Rng rng = makeRng(pixel, 3u);
+  uint neighbors[kMaxNeighbors];
+  uint k = 0u;
+  uint wanted = min(rc.c.neighbors, kMaxNeighbors);
+  for (uint attempt = 0u; attempt < 2u * wanted && k < wanted; ++attempt) {
+    float r = rc.c.radius * sqrt(rngNext(rng));
+    float phi = 2.0 * kPi * rngNext(rng);
+    ivec2 q = ivec2(xy) + ivec2(round(r * vec2(cos(phi), sin(phi))));
+    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(size))) || q == ivec2(xy)) {
+      continue;
+    }
+    uint n = uint(q.y) * size.x + uint(q.x);
+    PrimarySurface nps = rc.c.surfaceCur.s[n];
+    if (!validSurface(nps)) {
+      continue;
+    }
+    Surface ns = surfaceAt(nps.triangle, nps.bary, nps.dir);
+    float nDepth = distance(ns.p, pc.frame.f.camPos.xyz);
+    if (dot(ns.nv, sp.s.nv) < 0.9 || abs(nDepth - depth) > 0.1 * depth) {
+      continue;
+    }
+    neighbors[k] = n;
+    ++k;
+  }
+  if (k == 0u) {
+    rc.c.finalCur.r[pixel] = canonical;
+    return;
+  }
+  float kf = float(k);
+  float mc = canonical.M;
+  float pcCanonical = canonical.p;
+  float mCanonical = 0.0;
+  float wSum = 0.0;
+  Reservoir selected = canonical;
+  float selectedTarget = pcCanonical;
+  float total = mc;
+  for (uint i = 0u; i < k; ++i) {
+    uint n = neighbors[i];
+    Reservoir ri = rc.c.temporal.r[n];
+    ShadingPoint np = shadingPoint(rc.c.surfaceCur.s[n]);
+    float mi = ri.M;
+    total += mi;
+    float tNeighbor = 0.0;
+    float pcNeighbor = ri.light != kLightNone && ri.W > 0.0 ? targetWithVisibility(sp, ri.light, ri.data, tNeighbor) : 0.0;
+    float tUnused;
+    float piCanonical = canonical.light != kLightNone && canonical.W > 0.0 ? targetWithVisibility(np, canonical.light, canonical.data, tUnused) : 0.0;
+    float piNeighbor = ri.p;
+    mCanonical += safeRatio(mc / kf * pcCanonical, mi * piCanonical + mc / kf * pcCanonical) / kf;
+    float mNeighbor = safeRatio(mi * piNeighbor, mi * piNeighbor + mc / kf * pcNeighbor) / kf;
+    float w = mNeighbor * pcNeighbor * ri.W;
+    if (w > 0.0) {
+      wSum += w;
+      if (rngNext(rng) * wSum < w) {
+        selected = ri;
+        selected.T = tNeighbor;
+        selectedTarget = pcNeighbor;
+      }
+    }
+  }
+  float wCanonical = mCanonical * pcCanonical * canonical.W;
+  if (wCanonical > 0.0) {
+    wSum += wCanonical;
+    if (rngNext(rng) * wSum < wCanonical) {
+      selected = canonical;
+      selectedTarget = pcCanonical;
+    }
+  }
+  selected.M = total;
+  selected.p = selectedTarget;
+  selected.W = selectedTarget > 0.0 ? wSum / selectedTarget : 0.0;
+  rc.c.finalCur.r[pixel] = selected;
+}

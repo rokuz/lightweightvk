@@ -1,0 +1,28 @@
+#include "env.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform Push {
+  EnvPyramid pyramid;
+  uvec2 base;
+  uint envTexture;
+  uint pad;
+} pc;
+
+void main() {
+  uvec2 xy = gl_GlobalInvocationID.xy;
+  if (any(greaterThanEqual(xy, pc.base))) {
+    return;
+  }
+  ivec2 src = textureBindlessSize2D(pc.envTexture);
+  ivec2 scale = max(src / ivec2(pc.base), ivec2(1));
+  vec3 sum = vec3(0.0);
+  for (int y = 0; y < scale.y; ++y) {
+    for (int x = 0; x < scale.x; ++x) {
+      sum += texelFetchBindless2D(pc.envTexture, ivec2(xy) * scale + ivec2(x, y), 0).rgb;
+    }
+  }
+  float l = luminance(sum / float(scale.x * scale.y));
+  float sinTheta = sin(kPi * (float(xy.y) + 0.5) / float(pc.base.y));
+  pc.pyramid.t[xy.y * pc.base.x + xy.x] = vec2(max(l, 0.0) * sinTheta, sinTheta);
+}

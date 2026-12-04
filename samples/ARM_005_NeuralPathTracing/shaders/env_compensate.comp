@@ -1,0 +1,22 @@
+#include "env.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform Push {
+  EnvPyramid full;
+  EnvPyramid compensated;
+  uvec2 base;
+} pc;
+
+void main() {
+  uvec2 xy = gl_GlobalInvocationID.xy;
+  if (any(greaterThanEqual(xy, pc.base))) {
+    return;
+  }
+  uint top = envLevelOffset(pc.base, envNumLevels(pc.base) - 1u);
+  vec2 total = pc.full.t[top];
+  float average = total.y > 0.0 ? total.x / total.y : 0.0;
+  vec2 t = pc.full.t[xy.y * pc.base.x + xy.x];
+  float l = t.y > 0.0 ? t.x / t.y : 0.0;
+  pc.compensated.t[xy.y * pc.base.x + xy.x] = vec2(max(l - average, 0.0) * t.y, t.y);
+}

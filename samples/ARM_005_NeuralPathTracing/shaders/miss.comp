@@ -1,0 +1,68 @@
+#include "upscale.glsl"
+
+layout(local_size_x = 64) in;
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= pc.frame.f.counters.c.misses) {
+    return;
+  }
+  MissItem miss = loadMiss(idx);
+  vec3 sky = environmentRadiance(miss.dir);
+  if (miss.depth == 0u && pc.pathPass == 0u) {
+    measureFocus(miss.pixel, 1.0e4);
+    writeUpscaleInputs(miss.pixel, vec3(0.0), miss.dir, false);
+    writeDenoiseGuides(miss.pixel, vec3(1.0), vec3(0.0), -miss.dir, 1.0);
+  }
+  if (pc.frame.f.mode != kModePathTraced) {
+    if (miss.depth == 0u && pc.frame.f.mode == kModeEmission) {
+      addRadiance(miss.pixel, sky);
+    }
+    if (miss.depth == 0u && pc.frame.f.mode == kModePreview) {
+      addRadiance(miss.pixel, vec3(0.55, 0.65, 0.8));
+    }
+    return;
+  }
+  bool probe = isProbe(miss.pixel);
+  if (probe && miss.depth == 1u) {
+    pc.frame.f.mapProbes.v[miss.pixel & kProbeIndexMask].w = -1.0;
+    return;
+  }
+  PixelSampler ps = samplerForPixel(pixelOf(miss.pixel));
+  vec4 lambda;
+  vec4 lambdaPdf;
+  pixelWavelengths(ps, lambda, lambdaPdf);
+  bool sun = pc.frame.f.skyModel != 0u && insideSunCone(pc.frame.f.skyState, miss.dir);
+  if (pc.frame.f.restir.c.enabled != 0u && (miss.flags & kFlagDirectCovered) != 0u) {
+    return;
+  }
+  if (max(max(sky.r, sky.g), sky.b) <= 0.0 && !sun) {
+    return;
+  }
+  float w = miss.pdf > 0.0 ? powerHeuristic(miss.pdf, environmentLightPdf(miss.origin, miss.dir)) : 1.0;
+  vec4 skyRadiance = illuminant(sky, lambda);
+  vec4 le = skyRadiance * w;
+  vec4 full = skyRadiance;
+  if (sun) {
+    float ws = miss.pdf > 0.0 ? powerHeuristic(miss.pdf, sunLightPdf(miss.dir)) : 1.0;
+    vec4 sunRadiance = sunSpectrum(pc.frame.f.skyState, miss.dir, lambda);
+    le += sunRadiance * ws;
+    full += sunRadiance;
+  }
+  if ((miss.cacheCell & kCacheNone) != kCacheNone) {
+    cacheAccumulate(miss.cacheCell, kCacheIndirect, filmRgb(miss.cacheWeight * le, lambda, lambdaPdf));
+  }
+  if ((miss.flags & kFlagCacheUpdate) != 0u) {
+    return;
+  }
+  vec3 rgb = filmRgb(miss.beta * le, lambda, lambdaPdf);
+  if (pc.frame.f.restir.c.ptEnabled != 0u && (miss.flags & kFlagReconnectable) != 0u) {
+    ptRecord(miss.pixel, miss.depth * 4u + 2u, luminance(abs(rgb)), luminance(abs(filmRgb(miss.path.F * full, lambda, lambdaPdf))), miss.path.SF * full, miss.path.rcDir, miss.path.rcTri, miss.path.rcBary, get1D(ps, kDimWavelength));
+  } else {
+    if ((miss.flags & kFlagSpecularPath) != 0u) {
+      addRadianceSpecular(miss.pixel, rgb);
+    } else {
+      addRadiance(miss.pixel, rgb);
+    }
+  }
+}

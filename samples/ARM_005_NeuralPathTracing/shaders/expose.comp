@@ -1,0 +1,14 @@
+#include "exposure.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+  uvec2 xy = gl_GlobalInvocationID.xy;
+  uvec2 size = pc.frame.f.size;
+  if (any(greaterThanEqual(xy, size))) {
+    return;
+  }
+  vec4 sum = pc.frame.f.accum.v[xy.y * size.x + xy.x];
+  float scale = exposedMode() ? exposureRatio() : 1.0;
+  imageStoreBindless2D(pc.frame.f.outImage, ivec2(xy), vec4(sum.rgb / float(pc.frame.f.accumulated + 1u) * scale, 1.0));
+}

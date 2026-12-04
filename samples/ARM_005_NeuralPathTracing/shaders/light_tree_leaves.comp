@@ -1,0 +1,33 @@
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "lighttree.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(scalar, buffer_reference) buffer KeyBuffer { uint64_t k[]; };
+
+layout(push_constant) uniform Push {
+  LightNodes leaves;
+  KeyBuffer keys;
+  LightNodes nodes;
+  UintBuffer lights;
+  UintBuffer leafOf;
+  uint size;
+  uint count;
+} pc;
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.size) {
+    return;
+  }
+  uint64_t key = pc.keys.k[i];
+  if (key == 0xFFFFFFFFFFFFFFFFUL) {
+    pc.nodes.n[pc.size + i] = emptyLightNode();
+    return;
+  }
+  uint light = uint(key & 0xFFFFFFFFUL);
+  LightNode node = pc.leaves.n[light];
+  node.pad0 = pc.lights.u[light];
+  pc.nodes.n[pc.size + i] = node;
+  pc.leafOf.u[pc.lights.u[light]] = i;
+}

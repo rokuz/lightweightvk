@@ -1,0 +1,40 @@
+#include "wavefront.glsl"
+
+layout(local_size_x = 64) in;
+
+void main() {
+  uint index = gl_GlobalInvocationID.x;
+  if (index >= min(pc.frame.f.counters.c.rays[pc.wave & 1u], pc.frame.f.rayCapacity)) {
+    return;
+  }
+  RayQueue rays = currentRays();
+  vec3 origin = rays.r[index].origin;
+  vec3 dir = rays.r[index].dir;
+  rayQueryEXT rq;
+  rayQueryInitializeBindless(rq, pc.frame.f.tlas, gl_RayFlagsNoneEXT, 0xFFu, origin, 0.0, dir, 1.0e30);
+  while (rayQueryProceedEXT(rq)) {
+    if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) {
+      continue;
+    }
+    uint tri = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false) + rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+    TriangleData d = fetchTriangle(tri);
+    if ((pc.frame.f.params.m[d.material].flags & kMaterialGlass) == 0u) {
+      vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+      vec3 b = vec3(1.0 - bc.x - bc.y, bc.x, bc.y);
+      if (materialAlpha(pc.frame.f.materials.m[d.material], interpolateUv(d, b)) < 0.5) {
+        continue;
+      }
+    }
+    rayQueryConfirmIntersectionEXT(rq);
+  }
+  if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    uint triangle = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true) + rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+    float t = rayQueryGetIntersectionTEXT(rq, true);
+    uint slot = atomicAdd(pc.frame.f.counters.c.hits, 1u);
+    pc.frame.f.hits.h[slot] = HitRecord(bary, triangle, t, index);
+  } else {
+    uint slot = atomicAdd(pc.frame.f.counters.c.misses, 1u);
+    pc.frame.f.misses.m[slot] = index;
+  }
+}

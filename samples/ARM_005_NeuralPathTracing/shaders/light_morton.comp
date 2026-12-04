@@ -1,0 +1,41 @@
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "lighttree.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(scalar, buffer_reference) buffer KeyBuffer { uint64_t k[]; };
+
+layout(push_constant) uniform Push {
+  LightNodes leaves;
+  UintBuffer bounds;
+  KeyBuffer keys;
+  uint count;
+  uint size;
+} pc;
+
+uint spreadBits(uint v) {
+  v &= 0x3FFu;
+  v = (v | (v << 16u)) & 0x030000FFu;
+  v = (v | (v << 8u)) & 0x0300F00Fu;
+  v = (v | (v << 4u)) & 0x030C30C3u;
+  v = (v | (v << 2u)) & 0x09249249u;
+  return v;
+}
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.size) {
+    return;
+  }
+  if (i >= pc.count || pc.leaves.n[i].phi <= 0.0) {
+    pc.keys.k[i] = 0xFFFFFFFFFFFFFFFFUL;
+    return;
+  }
+  LightNode node = pc.leaves.n[i];
+  vec3 lo = vec3(unorderedFloat(pc.bounds.u[0]), unorderedFloat(pc.bounds.u[1]), unorderedFloat(pc.bounds.u[2]));
+  vec3 hi = vec3(unorderedFloat(pc.bounds.u[3]), unorderedFloat(pc.bounds.u[4]), unorderedFloat(pc.bounds.u[5]));
+  vec3 c = 0.5 * (node.bmin + node.bmax);
+  vec3 q = clamp((c - lo) / max(hi - lo, vec3(1.0e-6)), vec3(0.0), vec3(1.0)) * 1023.0;
+  uint code = spreadBits(uint(q.x)) | (spreadBits(uint(q.y)) << 1u) | (spreadBits(uint(q.z)) << 2u);
+  pc.keys.k[i] = (uint64_t(code) << 32) | uint64_t(i);
+}

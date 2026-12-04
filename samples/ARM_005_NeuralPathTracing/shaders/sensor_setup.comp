@@ -1,0 +1,176 @@
+#include "camera.glsl"
+#include "spectrum.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push {
+  FloatBuffer data;
+  FloatBuffer cie;
+  CameraStateBuffer cam;
+  uint rOffset;
+  uint rCount;
+  uint gOffset;
+  uint gCount;
+  uint bOffset;
+  uint bCount;
+  uint swatchOffset;
+  uint swatchPairs;
+  float whiteBalance;
+  uint pad;
+} pc;
+
+const uint kSLambda = 0u;
+const uint kS0 = 107u;
+const uint kS1 = 214u;
+const uint kS2 = 321u;
+const uint kSCount = 107u;
+const uint kSwatches = 24u;
+
+shared vec3 sCamera[kSwatches];
+shared vec3 sXyz[kSwatches];
+
+float piecewise(uint offset, uint count, float lambda) {
+  if (count == 0u) {
+    return 0.0;
+  }
+  float first = pc.data.f[offset];
+  float last = pc.data.f[offset + 2u * (count - 1u)];
+  if (lambda < first || lambda > last) {
+    return 0.0;
+  }
+  uint lo = 0u;
+  uint hi = count - 1u;
+  while (hi - lo > 1u) {
+    uint mid = (lo + hi) / 2u;
+    if (pc.data.f[offset + 2u * mid] <= lambda) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  float l0 = pc.data.f[offset + 2u * lo];
+  float l1 = pc.data.f[offset + 2u * hi];
+  float v0 = pc.data.f[offset + 2u * lo + 1u];
+  float v1 = pc.data.f[offset + 2u * hi + 1u];
+  return l1 > l0 ? mix(v0, v1, (lambda - l0) / (l1 - l0)) : v0;
+}
+
+float daylightBasis(uint table, float lambda) {
+  float x = (lambda - pc.data.f[kSLambda]) / 5.0;
+  if (x < 0.0 || x > float(kSCount - 1u)) {
+    return 0.0;
+  }
+  uint i = min(uint(x), kSCount - 2u);
+  return mix(pc.data.f[table + i], pc.data.f[table + i + 1u], x - float(i));
+}
+
+float blackbody(float lambdaNm, float t) {
+  const float c = 299792458.0;
+  const float h = 6.62606957e-34;
+  const float kb = 1.3806488e-23;
+  float l = lambdaNm * 1.0e-9;
+  return (2.0 * h * c * c) / (pow(l, 5.0) * (exp((h * c) / (l * kb * t)) - 1.0));
+}
+
+float illuminantD(float lambda, float temperature) {
+  float cct = temperature * 1.4388 / 1.4380;
+  if (cct < 4000.0) {
+    return blackbody(lambda, cct) * 1.0e-12;
+  }
+  float x;
+  if (cct <= 7000.0) {
+    x = -4.607e9 / (cct * cct * cct) + 2.9678e6 / (cct * cct) + 0.09911e3 / cct + 0.244063;
+  } else {
+    x = -2.0064e9 / (cct * cct * cct) + 1.9018e6 / (cct * cct) + 0.24748e3 / cct + 0.23704;
+  }
+  float y = -3.0 * x * x + 2.870 * x - 0.275;
+  float m = 0.0241 + 0.2562 * x - 0.7341 * y;
+  float m1 = (-1.3515 - 1.7703 * x + 5.9114 * y) / m;
+  float m2 = (0.0300 - 31.4424 * x + 30.0717 * y) / m;
+  return (daylightBasis(kS0, lambda) + daylightBasis(kS1, lambda) * m1 + daylightBasis(kS2, lambda) * m2) * 0.01;
+}
+
+bool cieSensor() {
+  return pc.rCount == 0u;
+}
+
+vec3 sensorCurves(float lambda) {
+  if (cieSensor()) {
+    return vec3(cieTable(pc.cie, kCieX, lambda), cieTable(pc.cie, kCieY, lambda), cieTable(pc.cie, kCieZ, lambda));
+  }
+  return vec3(piecewise(pc.rOffset, pc.rCount, lambda), piecewise(pc.gOffset, pc.gCount, lambda), piecewise(pc.bOffset, pc.bCount, lambda));
+}
+
+vec3 cieXyz(float lambda) {
+  return vec3(cieTable(pc.cie, kCieX, lambda), cieTable(pc.cie, kCieY, lambda), cieTable(pc.cie, kCieZ, lambda));
+}
+
+mat3 rowsToMat3(vec3 r0, vec3 r1, vec3 r2) {
+  return transpose(mat3(r0, r1, r2));
+}
+
+mat3 whiteBalance(vec2 src, vec2 dst) {
+  mat3 lmsFromXyz = rowsToMat3(vec3(0.8951, 0.2664, -0.1614), vec3(-0.7502, 1.7135, 0.0367), vec3(0.0389, -0.0685, 1.0296));
+  vec3 srcXyz = vec3(src.x / src.y, 1.0, (1.0 - src.x - src.y) / src.y);
+  vec3 dstXyz = vec3(dst.x / dst.y, 1.0, (1.0 - dst.x - dst.y) / dst.y);
+  vec3 srcLms = lmsFromXyz * srcXyz;
+  vec3 dstLms = lmsFromXyz * dstXyz;
+  mat3 scale = mat3(vec3(dstLms.x / srcLms.x, 0.0, 0.0), vec3(0.0, dstLms.y / srcLms.y, 0.0), vec3(0.0, 0.0, dstLms.z / srcLms.z));
+  return inverse(lmsFromXyz) * scale * lmsFromXyz;
+}
+
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  float temperature = pc.whiteBalance > 0.0 ? pc.whiteBalance : 6500.0;
+  if (t < kSwatches) {
+    uint swatch = pc.swatchOffset + t * 2u * pc.swatchPairs;
+    vec3 camera = vec3(0.0);
+    vec3 xyz = vec3(0.0);
+    float gIntegral = 0.0;
+    float yIntegral = 0.0;
+    float whiteG = 0.0;
+    float whiteY = 0.0;
+    for (float lambda = kLambdaMin; lambda <= kLambdaMax; lambda += 1.0) {
+      float r = piecewise(swatch, pc.swatchPairs, lambda);
+      float illum = illuminantD(lambda, temperature);
+      vec3 curves = sensorCurves(lambda);
+      vec3 cmf = cieXyz(lambda);
+      float d65 = cieTable(pc.cie, kCieD65, lambda);
+      camera += curves * r * illum;
+      gIntegral += curves.y * illum;
+      xyz += cmf * r * d65;
+      yIntegral += cmf.y * d65;
+      whiteG += curves.y * illum;
+      whiteY += cmf.y * illum;
+    }
+    sCamera[t] = camera / gIntegral;
+    sXyz[t] = xyz / yIntegral * (whiteY / whiteG);
+  }
+  barrier();
+  if (t == 0u) {
+    mat3 xyzFromSensor = mat3(1.0);
+    if (!cieSensor()) {
+      mat3 ata = mat3(0.0);
+      mat3 atb = mat3(0.0);
+      for (uint i = 0u; i < kSwatches; ++i) {
+        ata += outerProduct(sCamera[i], sCamera[i]);
+        atb += outerProduct(sCamera[i], sXyz[i]);
+      }
+      xyzFromSensor = transpose(inverse(ata) * atb);
+    } else if (pc.whiteBalance > 0.0) {
+      vec3 white = vec3(0.0);
+      for (float lambda = kLambdaMin; lambda <= kLambdaMax; lambda += 1.0) {
+        white += cieXyz(lambda) * illuminantD(lambda, temperature);
+      }
+      vec2 xy = white.xy / (white.x + white.y + white.z);
+      xyzFromSensor = whiteBalance(xy, vec2(0.3127, 0.3290));
+    }
+    mat3 o = kXyzToSrgb * xyzFromSensor;
+    pc.cam.s.outputFromSensor[0] = vec4(o[0][0], o[1][0], o[2][0], 0.0);
+    pc.cam.s.outputFromSensor[1] = vec4(o[0][1], o[1][1], o[2][1], 0.0);
+    pc.cam.s.outputFromSensor[2] = vec4(o[0][2], o[1][2], o[2][2], 0.0);
+  }
+  for (uint i = t; i < kSensorCurveSamples; i += 64u) {
+    pc.cam.s.curves[i] = vec4(sensorCurves(kLambdaMin + 5.0 * float(i)), 0.0);
+  }
+}

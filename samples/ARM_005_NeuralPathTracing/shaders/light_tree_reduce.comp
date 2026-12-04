@@ -1,0 +1,18 @@
+#include "lighttree.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform Push {
+  LightNodes nodes;
+  uint first;
+  uint count;
+} pc;
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.count) {
+    return;
+  }
+  uint node = pc.first + i;
+  pc.nodes.n[node] = unionNodes(pc.nodes.n[2u * node], pc.nodes.n[2u * node + 1u]);
+}

@@ -1,0 +1,25 @@
+#include "wavefront.glsl"
+#include "shadow.glsl"
+
+layout(location = 0) rayPayloadEXT ShadowPayload payload;
+
+void main() {
+  ShadowItem item = pc.frame.f.shadows.s[gl_LaunchIDEXT.x];
+  payload.visible = 0.0;
+  payload.transmittance = 1.0;
+  uint flags = gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT;
+  traceRayBindless(pc.frame.f.tlas, flags, 0xFFu, 0u, 1u, 0u, item.origin, 0.0, item.dir, item.tMax, 0);
+  if (payload.visible > 0.0) {
+    float T = payload.transmittance;
+    cacheAccumulate(item.cacheCell, kCacheDirect, item.cacheRadiance * T);
+    if ((item.cacheCell & kCacheUpdateOnly) != 0u) {
+      return;
+    }
+    if (item.isPathEvent != 0u) {
+      ptRecord(item.pixel, pc.wave * 4u + 1u, luminance(abs(item.radiance)) * T, item.target * T, item.suffix * T, item.rcDir, item.rcTri, item.rcBary, uintBitsToFloat(item.uLambdaBits));
+    } else {
+      addRadiance(item.pixel, item.radiance * T);
+      addRadianceSpecular(item.pixel, item.suffix.rgb * T);
+    }
+  }
+}

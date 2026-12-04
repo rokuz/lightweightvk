@@ -1,0 +1,55 @@
+#include "wavefront.glsl"
+#include "bsdf.glsl"
+
+layout(local_size_x = 64) in;
+
+void main() {
+  if (gl_GlobalInvocationID.x >= pc.frame.f.counters.c.shadows) {
+    return;
+  }
+  ShadowItem item = pc.frame.f.shadows.s[gl_GlobalInvocationID.x];
+  float transmittance = 1.0;
+  rayQueryEXT rq;
+  rayQueryInitializeBindless(rq, pc.frame.f.tlas, gl_RayFlagsTerminateOnFirstHitEXT, 0xFFu, item.origin, 0.0, item.dir, item.tMax);
+  while (rayQueryProceedEXT(rq)) {
+    if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) {
+      continue;
+    }
+    uint tri = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false) + rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+    TriangleData d = fetchTriangle(tri);
+    MaterialParams p = pc.frame.f.params.m[d.material];
+    if ((p.flags & kMaterialGlass) != 0u) {
+      vec3 p0 = vec3(d.v0.x, d.v0.y, d.v0.z);
+      vec3 n = cross(vec3(d.v1.x, d.v1.y, d.v1.z) - p0, vec3(d.v2.x, d.v2.y, d.v2.z) - p0);
+      float cosTheta = dot(n, n) > 0.0 ? abs(dot(normalize(n), normalize(rayQueryGetIntersectionObjectRayDirectionEXT(rq, false)))) : 1.0;
+      float r = frDielectric(cosTheta, p.ior > 1.0 ? p.ior : 1.5);
+      float t = 1.0 - r;
+      if (r < 1.0) {
+        r += t * t * r / (1.0 - r * r);
+        t = 1.0 - r;
+      }
+      transmittance *= t;
+      continue;
+    }
+    vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+    vec3 b = vec3(1.0 - bc.x - bc.y, bc.x, bc.y);
+    if (materialAlpha(pc.frame.f.materials.m[d.material], interpolateUv(d, b)) < 0.5) {
+      continue;
+    }
+    rayQueryConfirmIntersectionEXT(rq);
+  }
+  if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+    return;
+  }
+  float T = transmittance;
+  cacheAccumulate(item.cacheCell, kCacheDirect, item.cacheRadiance * T);
+  if ((item.cacheCell & kCacheUpdateOnly) != 0u) {
+    return;
+  }
+  if (item.isPathEvent != 0u) {
+    ptRecord(item.pixel, pc.wave * 4u + 1u, luminance(abs(item.radiance)) * T, item.target * T, item.suffix * T, item.rcDir, item.rcTri, item.rcBary, uintBitsToFloat(item.uLambdaBits));
+  } else {
+    addRadiance(item.pixel, item.radiance * T);
+    addRadianceSpecular(item.pixel, item.suffix.rgb * T);
+  }
+}

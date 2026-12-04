@@ -1,0 +1,35 @@
+#include "wavefront.glsl"
+
+layout(local_size_x = 1) in;
+
+void main() {
+  uint cur = pc.wave & 1u;
+  if (pc.stage == 0u) {
+#ifdef WAVEFRONT_RAY_QUERY_TRACE
+    pc.frame.f.counters.c.traceArgs[0] = (min(pc.frame.f.counters.c.rays[cur], pc.frame.f.rayCapacity) + 63u) / 64u;
+#else
+    pc.frame.f.counters.c.traceArgs[0] = min(pc.frame.f.counters.c.rays[cur], pc.frame.f.rayCapacity);
+#endif
+    pc.frame.f.counters.c.traceArgs[1] = 1u;
+    pc.frame.f.counters.c.traceArgs[2] = 1u;
+    pc.frame.f.counters.c.hits = 0u;
+    pc.frame.f.counters.c.misses = 0u;
+    pc.frame.f.counters.c.shadows = 0u;
+    pc.frame.f.counters.c.rays[cur ^ 1u] = 0u;
+  } else if (pc.stage == 1u) {
+    pc.frame.f.counters.c.hitArgs[0] = (pc.frame.f.counters.c.hits + 63u) / 64u;
+    pc.frame.f.counters.c.hitArgs[1] = 1u;
+    pc.frame.f.counters.c.hitArgs[2] = 1u;
+    pc.frame.f.counters.c.missArgs[0] = (pc.frame.f.counters.c.misses + 63u) / 64u;
+    pc.frame.f.counters.c.missArgs[1] = 1u;
+    pc.frame.f.counters.c.missArgs[2] = 1u;
+  } else {
+#ifdef WAVEFRONT_RAY_QUERY_TRACE
+    pc.frame.f.counters.c.shadowArgs[0] = (pc.frame.f.counters.c.shadows + 63u) / 64u;
+#else
+    pc.frame.f.counters.c.shadowArgs[0] = pc.frame.f.counters.c.shadows;
+#endif
+    pc.frame.f.counters.c.shadowArgs[1] = 1u;
+    pc.frame.f.counters.c.shadowArgs[2] = 1u;
+  }
+}

@@ -15,6 +15,38 @@
     }
 },
 {
+    "name": "neural/oidn",
+    "source": {
+        "type": "sourcefile",
+        "url": "https://huggingface.co/rokuz7/lvk-oidn-denoiser/resolve/main/models/oidn-960x544.vgf",
+        "sha1": "5757a6e419d87fe893a81a1536d3eaf5cd66d11f"
+    }
+},
+{
+    "name": "neural/oidn",
+    "source": {
+        "type": "sourcefile",
+        "url": "https://huggingface.co/rokuz7/lvk-oidn-denoiser/resolve/main/models/oidn-q8-960x544.vgf",
+        "sha1": "22fbe7a0d5a025494e00ce9121b71e7e3cc89e6d"
+    }
+},
+{
+    "name": "neural/oidn",
+    "source": {
+        "type": "sourcefile",
+        "url": "https://huggingface.co/rokuz7/lvk-oidn-denoiser/resolve/main/models/oidn-960x608.vgf",
+        "sha1": "06168404272a1c66250db6f56edaf9a7e968f01a"
+    }
+},
+{
+    "name": "neural/oidn",
+    "source": {
+        "type": "sourcefile",
+        "url": "https://huggingface.co/rokuz7/lvk-oidn-denoiser/resolve/main/models/oidn-q8-960x608.vgf",
+        "sha1": "bb7edb4c1ba72ce4f4f69e81f53ae8fffc254c20"
+    }
+},
+{
     "name": "CloudPackVDB",
     "source": {
         "type": "archive",
@@ -52,6 +84,14 @@
         "type": "archive",
         "url": "https://casual-effects.com/g3d/data10/research/model/bistro/BuildingTextures",
         "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_10_5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/48.0.2564.116 Safari/537.36"
+    }
+},
+{
+    "name": "pbrt-v4-bistro",
+    "source": {
+        "type": "archive",
+        "url": "https://github.com/rokuz/oss_assets/releases/download/pbrt-v4-bistro/pbrt-v4-bistro.zip",
+        "sha1": "ebdf59865dcc61e39361219405bfb1c050a9c13e"
     }
 },
 {
