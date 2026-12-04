@@ -1,0 +1,51 @@
+#include "sky.glsl"
+#include "env.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Push {
+  SkyStateBuffer sky;
+  FloatBuffer cie;
+  uint image;
+  uint width;
+  uint height;
+  uint pad;
+} pc;
+
+float cie(uint table, uint i) {
+  return pc.cie.f[table * kCieSamples + i];
+}
+
+void main() {
+  uvec2 xy = gl_GlobalInvocationID.xy;
+  if (xy.x >= pc.width || xy.y >= pc.height) {
+    return;
+  }
+  if (xy == uvec2(0u)) {
+    vec3 sun = vec3(0.0);
+    for (uint i = 0u; i < kCieSamples; ++i) {
+      float lambda = kLambdaMin + 5.0 * float(i);
+      uint low;
+      float frac;
+      skyBandPosition(lambda, low, frac);
+      float darkening = 0.0;
+      for (uint j = 0u; j < kLimbCount; ++j) {
+        darkening += mix(pc.sky.s.limb[low * kLimbCount + j], pc.sky.s.limb[(low + 1u) * kLimbCount + j], frac);
+      }
+      float l = mix(pc.sky.s.sun[low], pc.sky.s.sun[low + 1u], frac) * darkening;
+      sun += l * vec3(cie(0u, i), cie(1u, i), cie(2u, i));
+    }
+    vec3 rgb = pc.sky.s.sunVisible != 0u ? max(kXyzToSrgb * (sun * 5.0 * kLuminousEfficacy), vec3(0.0)) : vec3(0.0);
+    pc.sky.s.sunRgb = vec4(rgb, 0.0);
+  }
+  vec3 dir = envDirection((vec2(xy) + 0.5) / vec2(pc.width, pc.height));
+  vec3 xyz = vec3(0.0);
+  if (dir.y > 0.0) {
+    for (uint i = 0u; i < kCieSamples; ++i) {
+      float l = skyRadiance(pc.sky, dir, kLambdaMin + 5.0 * float(i));
+      xyz += l * vec3(cie(0u, i), cie(1u, i), cie(2u, i));
+    }
+    xyz *= 5.0 * kLuminousEfficacy;
+  }
+  imageStoreBindless2D(pc.image, ivec2(xy), vec4(max(kXyzToSrgb * xyz, vec3(0.0)), 1.0));
+}

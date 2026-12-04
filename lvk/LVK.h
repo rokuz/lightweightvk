@@ -855,6 +855,7 @@ struct RayTracingPipelineDesc final {
   SpecializationConstantDesc specInfo = {};
   uint32_t maxRecursionDepth = 0; // 0 = ContextConfig::maxRayRecursionDepth
   uint32_t stackSize = 0; // in bytes; 0 = driver default
+  bool opacityMicromaps = false; // trace against opacity micromaps (VK_KHR_opacity_micromap), see `IContext::supportsOpacityMicromap()`
   const char* debugName = "";
 };
 
@@ -1364,6 +1365,8 @@ class ICommandBuffer {
                                              uint32_t maxDrawCount,
                                              uint32_t stride = 0) = 0;
   virtual void cmdTraceRays(uint32_t width, uint32_t height, uint32_t depth = 1, const Dependencies& deps = {}) = 0;
+  // `indirectBuffer` holds a `VkTraceRaysIndirectCommandKHR` (width, height, depth) at `indirectBufferOffset`
+  virtual void cmdTraceRaysIndirect(BufferHandle indirectBuffer, size_t indirectBufferOffset = 0, const Dependencies& deps = {}) = 0;
 
   virtual void cmdSetBlendColor(const float color[4]) = 0;
   // the argument order is correct, so the `clamp` parameter can have a default value
@@ -1596,6 +1599,8 @@ struct ContextConfig {
   const void* pipelineCacheData = nullptr; // see IContext::getPipelineCacheData()
   size_t pipelineCacheDataSize = 0;
   uint32_t maxRayRecursionDepth = 0; // default for ray tracing pipelines (clamped to the device limit); 0 = device maximum
+  // createVulkanContextWithSwapchain() picks the first physical device whose name contains this string (case-insensitive)
+  const char* deviceName = nullptr;
   // Define preferred present modes, the first available present mode will  be used. PresentMode_FIFO is always available
   lvk::PresentMode presentModes[kMaxPresentModes] = {
 #if defined(__linux__) || defined(_M_ARM64)

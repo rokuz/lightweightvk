@@ -1,0 +1,450 @@
+#extension GL_EXT_ray_query : require
+
+#include "upscale.glsl"
+#include "exposure.glsl"
+#include "portal_map.glsl"
+
+layout(local_size_x = 64) in;
+
+const float kCausticClamp = 2.0;
+
+vec3 heat(float t) {
+  t = clamp(t, 0.0, 1.0);
+  return clamp(vec3(1.5 - abs(4.0 * t - 3.0), 1.5 - abs(4.0 * t - 2.0), 1.5 - abs(4.0 * t - 1.0)), 0.0, 1.0);
+}
+
+vec3 debugColor(HitItem hit, Surface s) {
+  uint mode = pc.frame.f.mode;
+  if (mode == kModeAlbedo) {
+    return materialAlbedo(pc.frame.f.materials.m[s.material], s.uv);
+  }
+  if (mode == kModeNormals) {
+    return s.ns * 0.5 + 0.5;
+  }
+  if (mode == kModeEmission) {
+    return emissionRgb(s.material, s.uv);
+  }
+  if (mode == kModePreview) {
+    vec3 e = emissionRgb(s.material, s.uv);
+    if (max(max(e.r, e.g), e.b) > 0.0) {
+      return e / max(max(e.r, e.g), e.b);
+    }
+    vec3 l = pc.frame.f.skyModel != 0u ? pc.frame.f.skyState.s.sunDir.xyz : normalize(vec3(0.3, 0.8, 0.4));
+    return materialAlbedo(pc.frame.f.materials.m[s.material], s.uv) * (0.25 + 0.75 * max(dot(s.ns, l), 0.0));
+  }
+  float density = s.area > 0.0 ? trianglePickProbability(hit.triangle) * pc.frame.f.stats.s.totalPower / s.area : 0.0;
+  return density > 0.0 ? heat(0.1 * log2(1.0 + density)) : vec3(0.05) * materialAlbedo(pc.frame.f.materials.m[s.material], s.uv);
+}
+
+const float kCacheWarmSamples = 16.0;
+const float kCacheUpdateRate = 0.25;
+
+void updatePreviousCell(HitItem hit, vec4 incoming, vec4 lambda, vec4 lambdaPdf) {
+  if ((hit.cacheCell & kCacheNone) != kCacheNone) {
+    cacheAccumulate(hit.cacheCell, kCacheIndirect, filmRgb(hit.cacheWeight * incoming, lambda, lambdaPdf));
+  }
+}
+
+float cacheRandom(uint pixel, uint depth) {
+  uint h = cacheMix(cacheMix(pixel, pc.frame.f.cacheFrame), depth * 7919u + pc.pathPass);
+  return float(h >> 8u) / 16777216.0;
+}
+
+float mapRandom(uint pixel, uint depth, uint salt) {
+  uint h = cacheMix(cacheMix(cacheMix(pixel, pc.frame.f.cacheFrame), depth * 7919u + pc.pathPass), salt);
+  return float(h >> 8u) / 16777216.0;
+}
+
+float portalTransmittance(vec3 origin, vec3 dir, float portalDistance) {
+  rayQueryEXT rq;
+  rayQueryInitializeBindless(rq, pc.frame.f.tlas, gl_RayFlagsNoneEXT, 0xFFu, origin, 0.0, dir, 1.0e30);
+  float transmittance = 1.0;
+  bool glassBeyond = false;
+  while (rayQueryProceedEXT(rq)) {
+    if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) {
+      continue;
+    }
+    uint tri = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false) + rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+    TriangleData d = fetchTriangle(tri);
+    MaterialParams p = pc.frame.f.params.m[d.material];
+    float t = 0.0;
+    if ((p.flags & kMaterialGlass) != 0u) {
+      vec3 p0 = vec3(d.v0.x, d.v0.y, d.v0.z);
+      vec3 n = cross(vec3(d.v1.x, d.v1.y, d.v1.z) - p0, vec3(d.v2.x, d.v2.y, d.v2.z) - p0);
+      float cosTheta = dot(n, n) > 0.0 ? abs(dot(normalize(n), normalize(rayQueryGetIntersectionObjectRayDirectionEXT(rq, false)))) : 1.0;
+      float r = frDielectric(cosTheta, p.ior > 1.0 ? p.ior : 1.5);
+      t = 1.0 - r;
+      if (r < 1.0) {
+        r += t * t * r / (1.0 - r * r);
+        t = 1.0 - r;
+      }
+    } else {
+      vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+      vec3 b = vec3(1.0 - bc.x - bc.y, bc.x, bc.y);
+      t = materialAlpha(pc.frame.f.materials.m[d.material], interpolateUv(d, b)) < 0.5 ? 1.0 : 0.0;
+    }
+    if (t <= 0.0) {
+      rayQueryConfirmIntersectionEXT(rq);
+    } else if (rayQueryGetIntersectionTEXT(rq, false) < portalDistance) {
+      transmittance *= t;
+    } else if ((p.flags & kMaterialGlass) != 0u) {
+      glassBeyond = true;
+    }
+  }
+  if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+    return glassBeyond ? transmittance : 0.0;
+  }
+  return rayQueryGetIntersectionTEXT(rq, true) < portalDistance ? 0.0 : transmittance;
+}
+
+void addPathRadiance(HitItem hit, vec3 rgb) {
+  if ((hit.flags & kFlagSpecularPath) != 0u) {
+    addRadianceSpecular(hit.pixel, rgb);
+  } else {
+    addRadiance(hit.pixel, rgb);
+  }
+}
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= pc.frame.f.counters.c.hits) {
+    return;
+  }
+  HitItem hit = loadHit(idx);
+  gConeLength = hit.pathLength + hit.t;
+  Surface s = surfaceAt(hit.triangle, hit.bary, hit.dir);
+  bool firstPass = pc.pathPass == 0u;
+  if (hit.depth == 0u && firstPass) {
+    measureFocus(hit.pixel, dot(s.p - pc.frame.f.camPos.xyz, pc.frame.f.camForward.xyz));
+    writeUpscaleInputs(hit.pixel, s.p, hit.dir, true);
+  }
+  if (pc.frame.f.mode != kModePathTraced) {
+    if (hit.depth == 0u) {
+      addRadiance(hit.pixel, debugColor(hit, s));
+    }
+    return;
+  }
+
+  PixelSampler ps = samplerForPixel(pixelOf(hit.pixel));
+  vec4 lambda;
+  vec4 lambdaPdf;
+  pixelWavelengths(ps, lambda, lambdaPdf);
+  float uLambda = get1D(ps, kDimWavelength);
+  vec4 beta = hit.beta;
+  PathState path = hit.path;
+  RestirConstantsBuffer restir = pc.frame.f.restir;
+  bool di = restir.c.enabled != 0u;
+  bool pt = restir.c.ptEnabled != 0u;
+  bool directCovered = di && (hit.flags & kFlagDirectCovered) != 0u;
+  bool isV2 = (hit.flags & kFlagFromPrimary) != 0u;
+  bool onRcPath = pt && (hit.flags & kFlagReconnectable) != 0u;
+  bool updateOnly = (hit.flags & kFlagCacheUpdate) != 0u;
+  bool probe = isProbe(hit.pixel);
+  vec4 emittedMis = vec4(0.0);
+
+  if (!probe && (hit.flags & kFlagNonDeltaBounce) != 0u && mapActive()) {
+    vec3 segmentOrigin = s.p - hit.dir * hit.t;
+    uint texel;
+    vec3 y;
+    if (portalsActive(segmentOrigin) && portalCrossing(segmentOrigin, hit.dir, hit.t, texel, y)) {
+      vec4 incoming = illuminant(mapRadiance(texel, hit.dir), lambda);
+      if (hit.pdf > 0.0) {
+        vec3 pPrev = s.p - hit.dir * (hit.dist + hit.t);
+        incoming *= powerHeuristic(hit.pdf, mapLightPdf(pPrev, y, hit.dir, texel));
+      }
+      if (!updateOnly) {
+        addPathRadiance(hit, filmRgb(beta * incoming, lambda, lambdaPdf));
+      }
+      updatePreviousCell(hit, incoming, lambda, lambdaPdf);
+      return;
+    }
+  }
+
+  vec3 le = emissionRgb(s.material, s.uv);
+  if (max(max(le.r, le.g), le.b) > 0.0 && !directCovered) {
+    float w = 1.0;
+    if (hit.pdf > 0.0) {
+      float lightPdf = triangleLightPdf(hit.triangle, s.area, hit.dist + hit.t, abs(dot(s.ng, hit.dir)), s.p - hit.dir * (hit.dist + hit.t), decodeOctahedral32(path.pad1));
+      w = powerHeuristic(hit.pdf, lightPdf);
+    }
+    vec4 emitted = emissionSpectrum(s.material, le, lambda);
+    emittedMis = emitted * w;
+    vec3 rgb = filmRgb(beta * emitted * w, lambda, lambdaPdf);
+    bool caustic = hit.pdf <= 0.0 && (hit.flags & kFlagNonDeltaBounce) != 0u;
+    if (caustic && (pc.frame.f.denoise.c.enabled != 0u || pc.frame.f.fireflyLimit != 0u)) {
+      float exposed = luminance(max(rgb, vec3(0.0))) * exposureRatio();
+      rgb *= exposed > kCausticClamp ? kCausticClamp / exposed : 1.0;
+    }
+    if (!updateOnly) {
+      if (onRcPath) {
+        ptRecord(hit.pixel, hit.depth * 4u, luminance(abs(rgb)), luminance(abs(filmRgb(path.F * emitted, lambda, lambdaPdf))), path.SF * emitted, path.rcDir, path.rcTri, path.rcBary, uLambda);
+      } else {
+        addPathRadiance(hit, rgb);
+      }
+    }
+  }
+  if (hit.depth >= pc.frame.f.maxDepth) {
+    updatePreviousCell(hit, emittedMis, lambda, lambdaPdf);
+    return;
+  }
+
+  Bsdf bsdf = materialBsdf(s.material, s.uv, lambda);
+  uint inside = hit.flags & kFlagInsideDielectric;
+  if (bsdf.kind == kBsdfDielectric && inside != 0u) {
+    bsdf.eta = 1.0 / bsdf.eta;
+  }
+  vec3 t;
+  vec3 b;
+  orthonormalBasis(s.ns, t, b);
+  vec3 wo = -hit.dir;
+  vec3 woLocal = vec3(dot(wo, t), dot(wo, b), dot(wo, s.ns));
+  bool delta = bsdf.kind == kBsdfThinDielectric || bsdf.kind == kBsdfDielectric;
+  bool cacheable = pc.frame.f.cacheEnabled != 0u && (hit.flags & kFlagNonDeltaBounce) != 0u && !delta;
+  uint cell = cacheable ? cacheFind(s.p, s.ng, true) : kCacheNone;
+  vec3 cachedTotal = cacheValue(cell, kCacheDirect).rgb + cacheValue(cell, kCacheIndirect).rgb;
+  updatePreviousCell(hit, emittedMis + illuminant(cachedTotal, lambda), lambda, lambdaPdf);
+  bool primaryReservoir = (di || pt) && hit.depth == 0u && !delta;
+  if ((di || pt) && hit.depth == 0u && firstPass) {
+    restir.c.surfaceCur.s[hit.pixel] = PrimarySurface(primaryReservoir ? hit.triangle : 0xFFFFFFFFu, hit.bary, hit.dir, hit.beta.x * float(max(pc.pathPasses, 1u)), 0u);
+  }
+  bool replacement = (hit.flags & kFlagDeltaTransmit) != 0u && !delta;
+  bool firstShading = hit.depth == 0u || replacement;
+  bool writeGBuffer = hit.depth == 0u ? firstPass : (replacement && pc.frame.f.denoise.c.gCur.g[hit.pixel].valid == 2u);
+  if (firstShading && writeGBuffer && (pc.frame.f.denoise.c.enabled != 0u || pc.frame.f.denoiseGuides != 0u)) {
+    if (replacement) {
+      vec3 view = pc.frame.f.denoise.c.gCur.g[hit.pixel].position - pc.frame.f.camPos.xyz;
+      float viewLength = length(view);
+      writeUpscaleInputs(hit.pixel, viewLength > 0.0 ? pc.frame.f.camPos.xyz + view / viewLength * (hit.pathLength + hit.t) : s.p, hit.dir, true);
+    }
+    vec3 albedo = vec3(1.0);
+    vec3 specularAlbedo = vec3(0.0);
+    float roughness = 1.0;
+    if (!delta) {
+      vec3 diffuse;
+      vec3 f0;
+      Bsdf inputs = materialBsdfInputs(s.material, s.uv, diffuse, f0);
+      albedo = inputs.kind == kBsdfCoatedDiffuse ? materialAlbedo(pc.frame.f.materials.m[s.material], s.uv) : diffuse * (1.0 + inputs.transmit);
+      roughness = sqrt(inputs.alpha);
+      specularAlbedo = specularAlbedoApprox(f0, roughness, dot(s.nv, -hit.dir));
+    }
+    writeDenoiseGuides(hit.pixel, delta ? vec3(0.0) : albedo, delta ? vec3(1.0) : specularAlbedo, s.ns, delta ? 0.0 : roughness);
+    pc.frame.f.denoise.c.gCur.g[hit.pixel] = GSample(s.p, encodeOctahedral32(s.nv), distance(s.p, pc.frame.f.camPos.xyz), 0.0, delta ? 2u : 1u, packHalf2x16(specularAlbedo.rg), albedo, packHalf2x16(vec2(specularAlbedo.b, roughness)), encodeOctahedral32(s.ns));
+  }
+  bool v2Event = pt && isV2 && !delta && hit.t > kReconnectionMinDistance && reconnectableVertex(s.material, s.uv);
+  bool v2Glossy = v2Event && glossyKind(bsdf);
+
+  bool diCovers = primaryReservoir && di && firstPass;
+  bool cacheUpdate = false;
+  bool cacheWarm = false;
+  if (cell != kCacheNone && !updateOnly) {
+    vec4 cachedDirect = cacheValue(cell, kCacheDirect);
+    vec4 cachedIndirect = cacheValue(cell, kCacheIndirect);
+    cacheWarm = cachedDirect.w >= kCacheWarmSamples && cachedIndirect.w >= kCacheWarmSamples;
+    if (cacheWarm) {
+      vec4 cachedSpectrum = illuminant(cachedDirect.rgb + cachedIndirect.rgb, lambda);
+      vec3 rgb = filmRgb(beta * cachedSpectrum, lambda, lambdaPdf);
+      if (onRcPath) {
+        ptRecord(hit.pixel, hit.depth * 4u + 3u, luminance(abs(rgb)), luminance(abs(filmRgb(path.F * cachedSpectrum, lambda, lambdaPdf))), path.SF * cachedSpectrum, path.rcDir, path.rcTri, path.rcBary, uLambda);
+      } else if (v2Event) {
+        ptRecord(hit.pixel, hit.depth * 4u + 3u, luminance(abs(rgb)), luminance(abs(filmRgb(path.F * cachedSpectrum, lambda, lambdaPdf))), cachedSpectrum, vec3(0.0), hit.triangle, hit.bary, uLambda);
+      } else if ((hit.flags & kFlagSpecularPath) != 0u) {
+        addRadianceSpecular(hit.pixel, rgb);
+      } else {
+        addRadiance(hit.pixel, rgb);
+      }
+      cacheUpdate = cacheRandom(hit.pixel, hit.depth) < kCacheUpdateRate;
+      if (!cacheUpdate) {
+        return;
+      }
+    }
+  }
+  bool cacheOnly = updateOnly || cacheUpdate;
+  if (!delta && !diCovers) {
+    cacheCountSample(cell, kCacheDirect);
+    LightSample ls;
+    float uChoice = get1D(ps, bounceDimension(hit.depth, kDimLightChoice));
+    vec2 uLight = get2D(ps, bounceDimension(hit.depth, kDimLightPoint));
+    if (sampleLight(s.p, s.ns, uChoice, uLight, lambda, ls) && facesLight(bsdf, ls.dir, s.ng)) {
+      vec3 wiLocal = vec3(dot(ls.dir, t), dot(ls.dir, b), dot(ls.dir, s.ns));
+      float bsdfPdf;
+      vec4 f = bsdfEval(bsdf, woLocal, wiLocal, bsdfPdf);
+      vec4 lightRadiance = ls.spectral ? ls.spectrum : illuminant(ls.rgb, lambda);
+      vec4 fcos = f * abs(wiLocal.z);
+      vec4 contribution = beta * fcos * lightRadiance / ls.pdf * powerHeuristic(ls.pdf, bsdfPdf);
+      if (max(max(contribution.x, contribution.y), max(contribution.z, contribution.w)) > 0.0) {
+        vec3 origin = offsetRayOrigin(s.p, s.pError, s.ng, ls.dir);
+        vec3 dir = ls.dir;
+        float tMax = 1.0e30;
+        if (!ls.environment) {
+          vec3 target = offsetRayOrigin(ls.point, ls.pError, ls.normal, -ls.dir);
+          vec3 d = target - origin;
+          float len = length(d);
+          dir = len > 0.0 ? d / len : ls.dir;
+          tMax = len * (1.0 - kShadowEpsilon);
+        }
+        float target = 0.0;
+        vec4 suffix = vec4(0.0);
+        vec3 rcDir = path.rcDir;
+        uint rcTri = path.rcTri;
+        vec2 rcBary = path.rcBary;
+        uint isEvent = 0u;
+        vec3 diffuseRgb = filmRgb(contribution, lambda, lambdaPdf);
+        if (firstShading) {
+          vec4 specularPart = beta * max(f - bsdfDiffusePart(bsdf, woLocal, wiLocal), vec4(0.0)) * abs(wiLocal.z) * lightRadiance / ls.pdf * powerHeuristic(ls.pdf, bsdfPdf);
+          vec3 specularRgb = filmRgb(specularPart, lambda, lambdaPdf);
+          suffix = vec4(specularRgb, 0.0);
+          diffuseRgb -= specularRgb;
+        } else if ((hit.flags & kFlagSpecularPath) != 0u) {
+          suffix = vec4(diffuseRgb, 0.0);
+          diffuseRgb = vec3(0.0);
+        }
+        if (v2Glossy && dot(ls.dir, s.ng) > 0.0) {
+          target = luminance(abs(filmRgb(path.F * fcos * lightRadiance, lambda, lambdaPdf)));
+          suffix = lightRadiance;
+          rcDir = ls.dir;
+          rcTri = hit.triangle;
+          rcBary = hit.bary;
+          isEvent = 1u;
+        } else if (onRcPath) {
+          target = luminance(abs(filmRgb(path.F * fcos * lightRadiance, lambda, lambdaPdf)));
+          suffix = path.SF * fcos * lightRadiance;
+          isEvent = 1u;
+        }
+        vec3 cacheRgb = cell != kCacheNone ? filmRgb(fcos * lightRadiance / ls.pdf * powerHeuristic(ls.pdf, bsdfPdf), lambda, lambdaPdf) : vec3(0.0);
+        uint slot = atomicAdd(pc.frame.f.counters.c.shadows, 1u);
+        pc.frame.f.shadows.s[slot] = ShadowItem(origin, hit.pixel, dir, tMax, isEvent != 0u ? filmRgb(contribution, lambda, lambdaPdf) : diffuseRgb, target, suffix, rcDir, rcTri, rcBary, isEvent, floatBitsToUint(uLambda), cacheRgb, cell | (cacheOnly ? kCacheUpdateOnly : 0u));
+      }
+    }
+  }
+
+  if (updateOnly && !delta) {
+    return;
+  }
+  if (!delta && !probe && mapReady() && portalsActive(s.p)) {
+    uint texel = mapSampleTexel(mapRandom(hit.pixel, hit.depth, 0x2f6b1a3du));
+    PortalTexel tx = pc.frame.f.mapTexels.t[texel];
+    PortalMapGroup g = pc.frame.f.mapGroups.g[tx.group];
+    vec3 y = tx.corner + (g.u * mapRandom(hit.pixel, hit.depth, 0x7a3c9e51u) + g.v * mapRandom(hit.pixel, hit.depth, 0x4d1f8b27u)) * g.texel;
+    vec3 r = y - s.p;
+    float dist = length(r);
+    vec3 dir = dist > 0.0 ? r / dist : vec3(0.0, 1.0, 0.0);
+    if (dist > 0.0 && dot(dir, g.outward) > 0.0 && facesLight(bsdf, dir, s.ng) && portalGroupContains(pc.frame.f.portalGroups.g[tx.group], y)) {
+      float lightPdf = mapLightPdf(s.p, y, dir, texel);
+      vec3 wiLocal = vec3(dot(dir, t), dot(dir, b), dot(dir, s.ns));
+      float bsdfPdf;
+      vec4 f = bsdfEval(bsdf, woLocal, wiLocal, bsdfPdf);
+      vec4 lightRadiance = illuminant(mapRadiance(texel, dir), lambda);
+      float scale = lightPdf > 0.0 ? abs(wiLocal.z) / lightPdf * powerHeuristic(lightPdf, bsdfPdf) : 0.0;
+      vec4 contribution = f * lightRadiance * scale;
+      if (max(max(contribution.x, contribution.y), max(contribution.z, contribution.w)) > 0.0) {
+        vec3 origin = offsetRayOrigin(s.p, s.pError, s.ng, dir);
+        float T = portalTransmittance(origin, dir, distance(origin, y));
+        if (T > 0.0) {
+          contribution *= T;
+          if (cell != kCacheNone) {
+            cacheAccumulate(cell, kCacheIndirect, filmRgb(contribution, lambda, lambdaPdf));
+          }
+          if (!cacheOnly) {
+            vec3 rgb = filmRgb(beta * contribution, lambda, lambdaPdf);
+            if (firstShading) {
+              vec3 specularRgb = filmRgb(beta * max(f - bsdfDiffusePart(bsdf, woLocal, wiLocal), vec4(0.0)) * lightRadiance * scale * T, lambda, lambdaPdf);
+              addRadianceSpecular(hit.pixel, specularRgb);
+              addRadiance(hit.pixel, rgb - specularRgb);
+            } else {
+              addPathRadiance(hit, rgb);
+            }
+          }
+        }
+      }
+    }
+  }
+  cacheCountSample(cell, kCacheIndirect);
+  float uLobe = get1D(ps, bounceDimension(hit.depth, kDimLobe));
+  vec2 uDir = get2D(ps, bounceDimension(hit.depth, kDimDirection));
+  BsdfSample bs = bsdfSample(bsdf, woLocal, uLobe, uDir);
+  if (!bs.valid) {
+    return;
+  }
+  float splitWeight = 1.0;
+  if (delta && hit.depth == 0u && pc.frame.f.denoiseGuides != 0u) {
+    BsdfSample reflected = bsdfSample(bsdf, woLocal, 0.0, uDir);
+    BsdfSample transmitted = bsdfSample(bsdf, woLocal, kOneMinusEpsilon, uDir);
+    if (reflected.valid && transmitted.valid && !reflected.transmission && transmitted.transmission) {
+      vec3 wiReflected = normalize(t * reflected.wi.x + b * reflected.wi.y + s.ns * reflected.wi.z);
+      uint splitSlot = atomicAdd(pc.frame.f.counters.c.rays[(pc.wave & 1u) ^ 1u], 1u);
+      if (splitSlot < pc.frame.f.rayCapacity) {
+        nextRays().r[splitSlot] = RayItem(offsetRayOrigin(s.p, s.pError, s.ng, wiReflected), hit.pixel | kSplitPixel, wiReflected, hit.depth + 1u, hit.beta * reflected.f * abs(reflected.wi.z), 0.0, 0.0, inside, hit.pathLength + hit.t, path, vec4(0.0), kCacheNone);
+        bs = transmitted;
+        splitWeight = transmitted.pdf;
+      }
+    }
+  }
+  vec3 wi = normalize(t * bs.wi.x + b * bs.wi.y + s.ns * bs.wi.z);
+  bool below = dot(wi, s.ng) < 0.0;
+  if (below != bs.transmission && !twoSidedKind(bsdf)) {
+    return;
+  }
+  vec4 fcos = bs.f * abs(bs.wi.z);
+  uint nextCell = cell;
+  vec4 cacheWeight = vec4(0.0);
+  if (cell != kCacheNone) {
+    cacheWeight = fcos / bs.pdf;
+  } else if (delta && (hit.cacheCell & kCacheNone) != kCacheNone) {
+    nextCell = hit.cacheCell & kCacheNone;
+    cacheWeight = hit.cacheWeight * fcos / bs.pdf;
+  }
+  beta *= fcos / bs.pdf * splitWeight;
+  if (hit.depth > 0u) {
+    float m = max(max(beta.x, beta.y), max(beta.z, beta.w)) / max(uintBitsToFloat(path.pad0), 1.0e-12);
+    if (m < 1.0) {
+      float q = max(0.0, 1.0 - m);
+      if (get1D(ps, bounceDimension(hit.depth, kDimRoulette)) < q) {
+        return;
+      }
+      beta /= 1.0 - q;
+      cacheWeight /= 1.0 - q;
+    }
+  }
+  if (max(max(beta.x, beta.y), max(beta.z, beta.w)) <= 0.0) {
+    return;
+  }
+  PathState next = path;
+  next.F = path.F * fcos;
+  if (!delta) {
+    next.pad1 = encodeOctahedral32(s.ns);
+  }
+  uint flags = 0u;
+  if (primaryReservoir) {
+    flags = (diCovers ? kFlagDirectCovered : 0u) | (pt && !bs.specular && glossyKind(bsdf) && dot(wi, s.ng) > 0.0 && reconnectableVertex(s.material, s.uv) ? kFlagFromPrimary : 0u);
+    next.SF = vec4(1.0);
+  } else if (v2Glossy && !bs.specular && dot(wi, s.ng) > 0.0) {
+    flags = kFlagReconnectable;
+    next.SF = vec4(1.0);
+    next.rcDir = wi;
+    next.rcTri = hit.triangle;
+    next.rcBary = hit.bary;
+  } else if (onRcPath) {
+    flags = kFlagReconnectable;
+    next.SF = path.SF * fcos;
+  }
+  vec3 origin = offsetRayOrigin(s.p, s.pError, s.ng, wi);
+  uint slot = atomicAdd(pc.frame.f.counters.c.rays[(pc.wave & 1u) ^ 1u], 1u);
+  if (slot >= pc.frame.f.rayCapacity) {
+    return;
+  }
+  float pdf = bs.specular ? 0.0 : bs.pdf;
+  float dist = 0.0;
+  if (bs.specular && bs.transmission && bsdf.kind == kBsdfThinDielectric && hit.pdf > 0.0) {
+    pdf = hit.pdf * bs.pdf;
+    dist = hit.dist + hit.t;
+    flags = (hit.flags & kFlagDirectCovered) | (onRcPath ? kFlagReconnectable : 0u);
+  }
+  if (bsdf.kind == kBsdfDielectric && bs.transmission) {
+    inside ^= kFlagInsideDielectric;
+  }
+  uint specularPath = firstShading ? (!delta && bs.glossy ? kFlagSpecularPath : 0u) : (hit.flags & kFlagSpecularPath);
+  bool throughGlass = hit.depth == 0u || (hit.flags & kFlagDeltaTransmit) != 0u;
+  specularPath |= delta && bs.transmission && throughGlass ? kFlagDeltaTransmit : 0u;
+  uint nonDelta = (hit.flags & kFlagNonDeltaBounce) | (delta ? 0u : kFlagNonDeltaBounce);
+  nextRays().r[slot] = RayItem(origin, hit.pixel, wi, hit.depth + 1u, beta, pdf, dist, flags | inside | specularPath | nonDelta | (cacheUpdate || updateOnly ? kFlagCacheUpdate : 0u), hit.pathLength + hit.t, next, cacheWeight, nextCell);
+}

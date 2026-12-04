@@ -1,0 +1,89 @@
+#include "restir_di.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+bool previousPixel(vec3 p, out uvec2 prev) {
+  RestirConstantsBuffer rc = pc.frame.f.restir;
+  uvec2 size = pc.frame.f.size;
+  prev = uvec2(0u);
+  vec3 d = p - rc.c.prevCamPos.xyz;
+  float z = dot(d, rc.c.prevCamForward.xyz);
+  if (z <= 0.0) {
+    return false;
+  }
+  float tanY = rc.c.prevCamPos.w;
+  float aspect = rc.c.prevCamForward.w;
+  if (pc.frame.f.cameraModel == kCameraLens && pc.frame.f.cameraState.s.focalLength > 0.0) {
+    vec2 sz = vec2(size);
+    float x = sqrt(pc.frame.f.filmDiagonal * pc.frame.f.filmDiagonal / (1.0 + (sz.y / sz.x) * (sz.y / sz.x)));
+    tanY = 0.5 * x * sz.y / sz.x / pc.frame.f.cameraState.s.focalLength;
+  }
+  vec2 ndc = vec2(dot(d, rc.c.prevCamRight.xyz) / (z * tanY * aspect), -dot(d, rc.c.prevCamUp.xyz) / (z * tanY));
+  vec2 uv = ndc * 0.5 + 0.5;
+  if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) {
+    return false;
+  }
+  prev = min(uvec2(uv * vec2(size)), size - 1u);
+  return true;
+}
+
+void main() {
+  uvec2 xy = gl_GlobalInvocationID.xy;
+  uvec2 size = pc.frame.f.size;
+  if (any(greaterThanEqual(xy, size))) {
+    return;
+  }
+  uint pixel = xy.y * size.x + xy.x;
+  RestirConstantsBuffer rc = pc.frame.f.restir;
+  Reservoir canonical = rc.c.initial.r[pixel];
+  PrimarySurface ps = rc.c.surfaceCur.s[pixel];
+  if (!validSurface(ps) || rc.c.temporalReuse == 0u || rc.c.historyValid == 0u) {
+    rc.c.temporal.r[pixel] = canonical;
+    return;
+  }
+  ShadingPoint sp = shadingPoint(ps);
+  uvec2 prevXy = xy;
+  if (rc.c.cameraMoved != 0u && !previousPixel(sp.s.p, prevXy)) {
+    rc.c.temporal.r[pixel] = canonical;
+    return;
+  }
+  uint prevPixel = prevXy.y * size.x + prevXy.x;
+  PrimarySurface pps = rc.c.surfacePrev.s[prevPixel];
+  if (!validSurface(pps)) {
+    rc.c.temporal.r[pixel] = canonical;
+    return;
+  }
+  ShadingPoint prev = shadingPoint(pps);
+  float depth = distance(sp.s.p, pc.frame.f.camPos.xyz);
+  float prevDepth = distance(prev.s.p, rc.c.prevCamPos.xyz);
+  if (dot(sp.s.nv, prev.s.nv) < 0.9 || abs(depth - prevDepth) > 0.1 * depth) {
+    rc.c.temporal.r[pixel] = canonical;
+    return;
+  }
+  Reservoir history = rc.c.finalPrev.r[prevPixel];
+  float mc = canonical.M;
+  float mp = min(history.M, kTemporalHistory * mc);
+  float tHistory = 0.0;
+  float pcHistory = history.light != kLightNone && history.W > 0.0 ? targetWithVisibility(sp, history.light, history.data, tHistory) : 0.0;
+  float tUnused;
+  float ppCanonical = canonical.light != kLightNone && canonical.W > 0.0 ? targetWithVisibility(prev, canonical.light, canonical.data, tUnused) : 0.0;
+  float pcCanonical = canonical.p;
+  float ppHistory = history.p;
+  float mCanonical = safeRatio(mc * pcCanonical, mc * pcCanonical + mp * ppCanonical);
+  float mHistory = safeRatio(mp * ppHistory, mp * ppHistory + mc * pcHistory);
+  float wCanonical = mCanonical * pcCanonical * canonical.W;
+  float wHistory = mHistory * pcHistory * history.W;
+  float wSum = wCanonical + wHistory;
+  Rng rng = makeRng(pixel, 2u);
+  Reservoir r = canonical;
+  float chosen = pcCanonical;
+  if (wSum > 0.0 && rngNext(rng) * wSum < wHistory) {
+    r = history;
+    r.T = tHistory;
+    chosen = pcHistory;
+  }
+  r.M = mc + mp;
+  r.p = chosen;
+  r.W = chosen > 0.0 ? wSum / chosen : 0.0;
+  rc.c.temporal.r[pixel] = r;
+}

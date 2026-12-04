@@ -1,0 +1,23 @@
+#include "denoise.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (!inside(p)) {
+    return;
+  }
+  DenoiseConstantsBuffer dc = pc.frame.f.denoise;
+  uint i = pixelIndex(p);
+  GSample g = dc.c.gCur.g[i];
+  Vec4Buffer result = (pc.stage & 1u) != 0u ? dc.c.ping : dc.c.pong;
+  Vec4Buffer resultSpec = (pc.stage & 1u) != 0u ? dc.c.pingSpec : dc.c.pongSpec;
+  if (g.valid == 0u) {
+    pc.frame.f.radiance.v[i] += vec4(dc.c.specular.v[i].rgb, 0.0);
+    return;
+  }
+  vec3 diffuse = result.v[i].rgb * demodulationAlbedo(g.albedo);
+  vec3 specular = resultSpec.v[i].rgb * demodulationAlbedo(specularAlbedoOf(g));
+  uint debugChannel = dc.c.debugChannel;
+  pc.frame.f.radiance.v[i] = vec4(finiteOrZero((debugChannel == 2u ? vec3(0.0) : diffuse) + (debugChannel == 1u ? vec3(0.0) : specular)), 0.0);
+}

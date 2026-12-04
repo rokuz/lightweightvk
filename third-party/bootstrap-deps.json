@@ -343,5 +343,15 @@
         "revision": "v3.12.0",
         "recursive": false
     }
+},
+{
+    "name": "dlss",
+    "predicate": "os.environ.get('LVK_WITH_DLSS') != 'OFF' and platform.system() in ('Windows', 'Linux') and platform.machine().lower() in ('amd64', 'x86_64')",
+    "source": {
+        "type": "git",
+        "url": "https://github.com/NVIDIA/DLSS.git",
+        "revision": "v310.9.16",
+        "recursive": false
+    }
 }
 ]

@@ -1,0 +1,42 @@
+#include "wavefront.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const float kFireflyRatio = 16.0;
+
+float radianceLuminance(uint pixel) {
+  vec3 c = pc.frame.f.radiance.v[pixel].rgb + pc.frame.f.splitRadiance.v[pixel].rgb;
+  return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec4 limitFirefly(uvec2 xy, uvec2 size, vec4 value) {
+  float neighbourMax = 0.0;
+  for (int y = -1; y <= 1; ++y) {
+    for (int x = -1; x <= 1; ++x) {
+      ivec2 q = ivec2(xy) + ivec2(x, y);
+      if ((x != 0 || y != 0) && all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, ivec2(size)))) {
+        neighbourMax = max(neighbourMax, radianceLuminance(uint(q.y) * size.x + uint(q.x)));
+      }
+    }
+  }
+  float limit = kFireflyRatio * neighbourMax;
+  float lum = dot(value.rgb, vec3(0.2126, 0.7152, 0.0722));
+  return lum > limit && limit > 0.0 ? vec4(value.rgb * (limit / lum), value.a) : value;
+}
+
+void main() {
+  uvec2 xy = gl_GlobalInvocationID.xy;
+  uvec2 size = pc.frame.f.size;
+  if (any(greaterThanEqual(xy, size))) {
+    return;
+  }
+  uint pixel = xy.y * size.x + xy.x;
+  vec4 sum = pc.frame.f.radiance.v[pixel] + vec4(pc.frame.f.splitRadiance.v[pixel].rgb, 0.0);
+  if (pc.frame.f.fireflyLimit != 0u) {
+    sum = limitFirefly(xy, size, sum);
+  }
+  if (pc.frame.f.accumulated > 0u) {
+    sum += pc.frame.f.accum.v[pixel];
+  }
+  pc.frame.f.accum.v[pixel] = sum;
+}

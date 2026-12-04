@@ -1,0 +1,160 @@
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push {
+  FloatBuffer tables;
+  FloatBuffer table;
+} pc;
+
+shared vec4 sTbl[kCieFineSamples];
+shared vec3 sWhite;
+
+float labF(float t) {
+  const float delta = 6.0 / 29.0;
+  return t > delta * delta * delta ? pow(t, 1.0 / 3.0) : t / (delta * delta * 3.0) + 4.0 / 29.0;
+}
+
+float labDF(float t) {
+  const float delta = 6.0 / 29.0;
+  return t > delta * delta * delta ? 1.0 / (3.0 * pow(t, 2.0 / 3.0)) : 1.0 / (delta * delta * 3.0);
+}
+
+vec3 cieLab(vec3 rgb) {
+  vec3 xyz = kSrgbToXyz * rgb;
+  float fx = labF(xyz.x / sWhite.x);
+  float fy = labF(xyz.y / sWhite.y);
+  float fz = labF(xyz.z / sWhite.z);
+  return vec3(116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz));
+}
+
+mat3 cieLabJacobian(vec3 rgb) {
+  vec3 xyz = kSrgbToXyz * rgb;
+  float dx = labDF(xyz.x / sWhite.x) / sWhite.x;
+  float dy = labDF(xyz.y / sWhite.y) / sWhite.y;
+  float dz = labDF(xyz.z / sWhite.z) / sWhite.z;
+  mat3 dLabDXyz = mat3(
+      0.0, 500.0 * dx, 0.0,
+      116.0 * dy, -500.0 * dy, 200.0 * dy,
+      0.0, 0.0, -200.0 * dz);
+  return dLabDXyz * kSrgbToXyz;
+}
+
+void evalSpectrum(vec3 c, out vec3 rgb, out mat3 dRgbDc) {
+  rgb = vec3(0.0);
+  vec3 d0 = vec3(0.0);
+  vec3 d1 = vec3(0.0);
+  vec3 d2 = vec3(0.0);
+  for (uint i = 0u; i < kCieFineSamples; ++i) {
+    vec4 t = sTbl[i];
+    float l = t.w;
+    float x = (c.x * l + c.y) * l + c.z;
+    float q = 1.0 + x * x;
+    float s = 0.5 * x / sqrt(q) + 0.5;
+    float ds = 0.5 / (q * sqrt(q));
+    rgb += t.xyz * s;
+    d0 += t.xyz * (ds * l * l);
+    d1 += t.xyz * (ds * l);
+    d2 += t.xyz * ds;
+  }
+  dRgbDc = mat3(d0, d1, d2);
+}
+
+vec3 solve3(mat3 a, vec3 b, out bool ok) {
+  float det = determinant(a);
+  ok = abs(det) > 1.0e-30;
+  if (!ok) {
+    return vec3(0.0);
+  }
+  return inverse(a) * b;
+}
+
+vec3 gaussNewton(vec3 target, vec3 c) {
+  vec3 targetLab = cieLab(target);
+  for (int it = 0; it < 15; ++it) {
+    vec3 rgb;
+    mat3 dRgb;
+    evalSpectrum(c, rgb, dRgb);
+    vec3 residual = targetLab - cieLab(rgb);
+    mat3 jac = -(cieLabJacobian(rgb) * dRgb);
+    bool ok;
+    vec3 step = solve3(jac, residual, ok);
+    if (!ok) {
+      break;
+    }
+    c -= step;
+    float r = dot(residual, residual);
+    float m = max(max(c.x, c.y), c.z);
+    if (m > 200.0) {
+      c *= 200.0 / m;
+    }
+    if (r < 1.0e-6) {
+      break;
+    }
+  }
+  return c;
+}
+
+float smoothstep01(float x) {
+  return x * x * (3.0 - 2.0 * x);
+}
+
+float zNode(uint k) {
+  return smoothstep01(smoothstep01(float(k) / float(kRgbToSpecRes - 1u)));
+}
+
+void store(uint l, uint k, uint j, uint i, vec3 c) {
+  const float c0 = 360.0;
+  const float c1 = 1.0 / (830.0 - 360.0);
+  vec3 o = vec3(c.x * c1 * c1, c.y * c1 - 2.0 * c.x * c0 * c1 * c1, c.z - c.y * c0 * c1 + c.x * (c0 * c1) * (c0 * c1));
+  uint idx = (((l * kRgbToSpecRes + k) * kRgbToSpecRes + j) * kRgbToSpecRes + i) * 3u + kRgbToSpecRes;
+  pc.table.f[idx] = o.x;
+  pc.table.f[idx + 1u] = o.y;
+  pc.table.f[idx + 2u] = o.z;
+}
+
+void main() {
+  for (uint i = gl_LocalInvocationID.x; i < kCieFineSamples; i += gl_WorkGroupSize.x) {
+    sTbl[i] = vec4(pc.tables.f[i], pc.tables.f[kCieFineSamples + i], pc.tables.f[2u * kCieFineSamples + i], pc.tables.f[3u * kCieFineSamples + i]);
+  }
+  if (gl_LocalInvocationID.x == 0u) {
+    sWhite = vec3(pc.tables.f[4u * kCieFineSamples], pc.tables.f[4u * kCieFineSamples + 1u], pc.tables.f[4u * kCieFineSamples + 2u]);
+  }
+  barrier();
+
+  uint id = gl_GlobalInvocationID.x;
+  uint res = kRgbToSpecRes;
+  if (id < res) {
+    pc.table.f[id] = zNode(id);
+  }
+  if (id >= 3u * res * res) {
+    return;
+  }
+  uint i = id % res;
+  uint j = (id / res) % res;
+  uint l = id / (res * res);
+  float x = float(i) / float(res - 1u);
+  float y = float(j) / float(res - 1u);
+  uint start = res / 5u;
+
+  vec3 c = vec3(0.0);
+  for (uint k = start; k < res; ++k) {
+    float b = zNode(k);
+    vec3 rgb;
+    rgb[l] = b;
+    rgb[(l + 1u) % 3u] = x * b;
+    rgb[(l + 2u) % 3u] = y * b;
+    c = gaussNewton(rgb, c);
+    store(l, k, j, i, c);
+  }
+  c = vec3(0.0);
+  for (int k = int(start); k >= 0; --k) {
+    float b = zNode(uint(k));
+    vec3 rgb;
+    rgb[l] = b;
+    rgb[(l + 1u) % 3u] = x * b;
+    rgb[(l + 2u) % 3u] = y * b;
+    c = gaussNewton(rgb, c);
+    store(l, uint(k), j, i, c);
+  }
+}

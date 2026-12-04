@@ -1,0 +1,24 @@
+#include "denoise.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (!inside(p)) {
+    return;
+  }
+  DenoiseConstantsBuffer dc = pc.frame.f.denoise;
+  Vec4Buffer src = (pc.wave & 1u) == 0u ? channelPong(dc) : channelPing(dc);
+  float sum = 0.0;
+  float n = 0.0;
+  for (int y = -1; y <= 1; ++y) {
+    for (int x = -1; x <= 1; ++x) {
+      ivec2 q = p + ivec2(x, y);
+      if (inside(q)) {
+        sum += luminance(src.v[pixelIndex(q)].rgb);
+        n += 1.0;
+      }
+    }
+  }
+  dc.c.guide.v[pixelIndex(p) * 2u + denoiseChannel()] = sum / max(n, 1.0);
+}

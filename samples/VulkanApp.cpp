@@ -336,6 +336,12 @@ VulkanApp::VulkanApp(int argc, char* argv[], const VulkanAppConfig& cfg) : cfg_(
       } else {
         LLOGW("Specify a file name for `--screenshot-file <filename>`");
       }
+    } else if (!strcmp(argv[i], "--device")) {
+      if (i + 1 < argc) {
+        cfg_.contextConfig.deviceName = argv[++i];
+      } else {
+        LLOGW("Specify a part of the device name for `--device <name>`");
+      }
     } else if (!strcmp(argv[i], "--width")) {
       if (i + 1 < argc) {
         cfg_.width = (int)strtol(argv[++i], nullptr, 10);
@@ -697,11 +703,11 @@ void VulkanApp::run(DrawFrameFunc drawFrame) {
         source->process(androidApp_, source);
       }
     }
-  } while (!androidApp_->destroyRequested);
+  } while (!androidApp_->destroyRequested && !exitRequested_);
 #elif LVK_WITH_GLFW
   const float kTimeQuantum = 0.02f;
   double accTime = 0;
-  while (cfg_.contextConfig.enableHeadlessSurface || !glfwWindowShouldClose(window_)) {
+  while (!exitRequested_ && (cfg_.contextConfig.enableHeadlessSurface || !glfwWindowShouldClose(window_))) {
     const double newTimeStamp = glfwGetTime();
     const float deltaSeconds = cfg_.screenshotFrameNumber ? kTimeQuantum : static_cast<float>(newTimeStamp - timeStamp);
     timeStamp = newTimeStamp;
@@ -773,7 +779,7 @@ void VulkanApp::run(DrawFrameFunc drawFrame) {
 
   const float kTimeQuantum = 0.02f;
   double accTime = 0;
-  while (cfg_.contextConfig.enableHeadlessSurface || running) {
+  while (!exitRequested_ && (cfg_.contextConfig.enableHeadlessSurface || running)) {
     const double newTimeStamp = glfwGetTime();
     const float deltaSeconds = cfg_.screenshotFrameNumber ? kTimeQuantum : static_cast<float>(newTimeStamp - timeStamp);
     timeStamp = newTimeStamp;

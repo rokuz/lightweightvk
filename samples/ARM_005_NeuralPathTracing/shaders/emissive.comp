@@ -1,0 +1,59 @@
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform Push {
+  Vertices vertices;
+  Indices indices;
+  Materials materials;
+  MaterialParamsBuffer params;
+  FloatBuffer power;
+  LightStatsBuffer stats;
+  uint numTriangles;
+  float sceneScale;
+  uint linearSampler;
+  uint pad;
+} pc;
+
+vec3 triangleEmission(Material m, MaterialParams p, vec2 uv0, vec2 uv1, vec2 uv2) {
+  vec3 e = p.emission.rgb;
+  if (m.texEmissive == 0u || max(max(e.r, e.g), e.b) <= 0.0) {
+    return e;
+  }
+  return e * averageTriangleEmission(m, pc.linearSampler, uv0, uv1, uv2);
+}
+
+void main() {
+  uint tri = gl_GlobalInvocationID.x;
+  if (tri >= pc.numTriangles) {
+    return;
+  }
+  uint i0 = pc.indices.i[3u * tri];
+  uint i1 = pc.indices.i[3u * tri + 1u];
+  uint i2 = pc.indices.i[3u * tri + 2u];
+  Vertex v0 = pc.vertices.v[i0];
+  Vertex v1 = pc.vertices.v[i1];
+  Vertex v2 = pc.vertices.v[i2];
+  uint mtl = uint(v0.mtlIndex);
+  MaterialParams p = pc.params.m[mtl];
+  pc.power.f[tri] = 0.0;
+  if (max(max(p.emission.r, p.emission.g), p.emission.b) <= 0.0) {
+    return;
+  }
+  Material m = pc.materials.m[mtl];
+  vec3 e = triangleEmission(m, p, unpackHalf2x16(v0.uv), unpackHalf2x16(v1.uv), unpackHalf2x16(v2.uv));
+  vec3 p0 = vec3(v0.x, v0.y, v0.z) * pc.sceneScale;
+  vec3 p1 = vec3(v1.x, v1.y, v1.z) * pc.sceneScale;
+  vec3 p2 = vec3(v2.x, v2.y, v2.z) * pc.sceneScale;
+  float area = 0.5 * length(cross(p1 - p0, p2 - p0));
+  if (area <= 0.0) {
+    return;
+  }
+  float textured = m.texEmissive != 0u ? 1.0e-3 * luminance(p.emission.rgb) : 0.0;
+  float power = kPi * area * max(luminance(e), textured);
+  if (power <= 0.0) {
+    return;
+  }
+  pc.power.f[tri] = power;
+  atomicAdd(pc.stats.s.count, 1u);
+}

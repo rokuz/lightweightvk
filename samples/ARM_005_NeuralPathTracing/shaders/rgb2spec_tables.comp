@@ -1,0 +1,52 @@
+#include "common.glsl"
+
+layout(local_size_x = 512) in;
+
+layout(push_constant) uniform Push {
+  FloatBuffer cie;
+  FloatBuffer tables;
+} pc;
+
+shared vec3 sWhite[512];
+
+float cieInterp(uint channel, float lambda) {
+  float x = (lambda - kLambdaMin) * float(kCieSamples - 1u) / (kLambdaMax - kLambdaMin);
+  int offset = clamp(int(x), 0, int(kCieSamples) - 2);
+  float w = x - float(offset);
+  uint base = channel * kCieSamples + uint(offset);
+  return (1.0 - w) * pc.cie.f[base] + w * pc.cie.f[base + 1u];
+}
+
+void main() {
+  uint i = gl_LocalInvocationID.x;
+  vec3 white = vec3(0.0);
+  if (i < kCieFineSamples) {
+    float h = (kLambdaMax - kLambdaMin) / float(kCieFineSamples - 1u);
+    float lambda = kLambdaMin + float(i) * h;
+    vec3 xyz = vec3(cieInterp(0u, lambda), cieInterp(1u, lambda), cieInterp(2u, lambda));
+    float illum = cieInterp(3u, lambda);
+    float weight = 3.0 / 8.0 * h;
+    if (i != 0u && i != kCieFineSamples - 1u) {
+      weight *= ((i - 1u) % 3u == 2u) ? 2.0 : 3.0;
+    }
+    vec3 rgb = kXyzToSrgb * (xyz * illum * weight);
+    pc.tables.f[i] = rgb.r;
+    pc.tables.f[kCieFineSamples + i] = rgb.g;
+    pc.tables.f[2u * kCieFineSamples + i] = rgb.b;
+    pc.tables.f[3u * kCieFineSamples + i] = (lambda - kLambdaMin) / (kLambdaMax - kLambdaMin);
+    white = xyz * illum * weight;
+  }
+  sWhite[i] = white;
+  barrier();
+  for (uint stride = 256u; stride > 0u; stride >>= 1u) {
+    if (i < stride) {
+      sWhite[i] += sWhite[i + stride];
+    }
+    barrier();
+  }
+  if (i == 0u) {
+    pc.tables.f[4u * kCieFineSamples] = sWhite[0].x;
+    pc.tables.f[4u * kCieFineSamples + 1u] = sWhite[0].y;
+    pc.tables.f[4u * kCieFineSamples + 2u] = sWhite[0].z;
+  }
+}

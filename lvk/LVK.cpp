@@ -597,6 +597,34 @@ std::unique_ptr<lvk::IContext> lvk::createVulkanContextWithSwapchain(LVKwindow* 
     return nullptr;
   }
 
+  if (selectedDevice < 0 && cfg.deviceName && *cfg.deviceName) {
+    // ASCII case-insensitive substring search
+    const auto lower = [](char c) -> char { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; };
+    const auto contains = [&lower](const char* text, const char* pattern) -> bool {
+      for (; *text; text++) {
+        const char* t = text;
+        const char* p = pattern;
+        while (*t && *p && lower(*t) == lower(*p)) {
+          t++;
+          p++;
+        }
+        if (!*p) {
+          return true;
+        }
+      }
+      return false;
+    };
+    for (uint32_t i = 0; i != numDevices; i++) {
+      if (contains(devices[i].name, cfg.deviceName)) {
+        selectedDevice = (int)i;
+        break;
+      }
+    }
+    if (selectedDevice < 0) {
+      LLOGW("No physical device matches `%s`\n", cfg.deviceName);
+    }
+  }
+
   if (selectedDevice < 0) {
     selectedDevice = [preferredDeviceType, &devices, numDevices]() -> int {
       // define device type priority order

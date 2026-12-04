@@ -1,0 +1,35 @@
+#include "portal_map.glsl"
+
+layout(local_size_x = 1024) in;
+
+shared float partial[1024];
+
+void main() {
+  uint n = pc.frame.f.mapTexelCount;
+  uint tid = gl_LocalInvocationID.x;
+  uint chunk = (n + 1023u) / 1024u;
+  uint begin = min(tid * chunk, n);
+  uint end = min(begin + chunk, n);
+  FloatBuffer cdf = pc.frame.f.mapCdf;
+  float s = 0.0;
+  for (uint t = begin; t < end; ++t) {
+    vec3 sum = vec3(0.0);
+    for (uint b = 0u; b < kMapBins; ++b) {
+      sum += pc.frame.f.map.v[t * kMapBins + b].rgb;
+    }
+    s += max(luminance(sum), 0.0) / float(kMapBins);
+    cdf.f[t] = s;
+  }
+  partial[tid] = s;
+  barrier();
+  for (uint off = 1u; off < 1024u; off <<= 1u) {
+    float v = tid >= off ? partial[tid - off] : 0.0;
+    barrier();
+    partial[tid] += v;
+    barrier();
+  }
+  float prefix = tid > 0u ? partial[tid - 1u] : 0.0;
+  for (uint t = begin; t < end; ++t) {
+    cdf.f[t] += prefix;
+  }
+}

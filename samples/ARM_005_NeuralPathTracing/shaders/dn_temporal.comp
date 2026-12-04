@@ -1,0 +1,134 @@
+#include "denoise.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const float kHistoryNormalCos = 0.7;
+const float kFireflyRatio = 16.0;
+
+bool reproject(vec3 position, out vec2 pixel) {
+  DenoiseConstantsBuffer dc = pc.frame.f.denoise;
+  vec2 size = vec2(pc.frame.f.size);
+  pixel = vec2(0.0);
+  vec3 d = position - dc.c.prevCamPos.xyz;
+  float z = dot(d, dc.c.prevCamForward.xyz);
+  if (z <= 0.0) {
+    return false;
+  }
+  float tanY = dc.c.prevCamPos.w;
+  float aspect = dc.c.prevCamForward.w;
+  if (pc.frame.f.cameraModel == kCameraLens && pc.frame.f.cameraState.s.focalLength > 0.0) {
+    float x = sqrt(pc.frame.f.filmDiagonal * pc.frame.f.filmDiagonal / (1.0 + (size.y / size.x) * (size.y / size.x)));
+    tanY = 0.5 * x * size.y / size.x / pc.frame.f.cameraState.s.focalLength;
+  }
+  vec2 ndc = vec2(dot(d, dc.c.prevCamRight.xyz) / (z * tanY * aspect), -dot(d, dc.c.prevCamUp.xyz) / (z * tanY));
+  pixel = (ndc * 0.5 + 0.5) * size - 0.5;
+  return true;
+}
+
+bool historyMatches(GSample h, vec3 normal, float expectedDepth) {
+  return h.valid != 0u && dot(normal, decodeOctahedral32(h.normal)) >= kHistoryNormalCos && abs(h.depth - expectedDepth) <= 0.05 * expectedDepth;
+}
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (!inside(p)) {
+    return;
+  }
+  DenoiseConstantsBuffer dc = pc.frame.f.denoise;
+  uint i = pixelIndex(p);
+  vec4 current = channelIllumination(dc).v[i];
+  GSample g = dc.c.gCur.g[i];
+  if (g.valid == 0u) {
+    channelHistoryCur(dc).v[i] = vec4(current.rgb, 0.0);
+    channelMomentsCur(dc).v[i] = vec2(0.0);
+    channelPing(dc).v[i] = vec4(current.rgb, 0.0);
+    return;
+  }
+  float neighbourMax = 0.0;
+  for (int y = -1; y <= 1; ++y) {
+    for (int x = -1; x <= 1; ++x) {
+      ivec2 q = p + ivec2(x, y);
+      if ((x != 0 || y != 0) && inside(q) && dc.c.gCur.g[pixelIndex(q)].valid != 0u) {
+        neighbourMax = max(neighbourMax, channelIllumination(dc).v[pixelIndex(q)].w);
+      }
+    }
+  }
+  float limit = kFireflyRatio * neighbourMax;
+  if (current.w > limit && limit > 0.0) {
+    current = vec4(current.rgb * (limit / current.w), limit);
+  }
+  float lum = current.w;
+  vec3 normal = decodeOctahedral32(g.normal);
+  vec3 history = vec3(0.0);
+  vec2 moments = vec2(0.0);
+  float histLength = 0.0;
+  float weightSum = 0.0;
+  vec2 prev;
+  if (dc.c.historyValid != 0u && (dc.c.cameraMoved == 0u ? true : reproject(g.position, prev))) {
+    if (dc.c.cameraMoved == 0u) {
+      prev = vec2(p);
+    }
+    ivec2 base = ivec2(floor(prev));
+    vec2 f = prev - vec2(base);
+    float expectedDepth = distance(g.position, dc.c.prevCamPos.xyz);
+    for (int k = 0; k < 4; ++k) {
+      ivec2 q = base + ivec2(k & 1, k >> 1);
+      if (!inside(q)) {
+        continue;
+      }
+      uint j = pixelIndex(q);
+      GSample h = dc.c.gPrev.g[j];
+      if (!historyMatches(h, normal, expectedDepth)) {
+        continue;
+      }
+      float w = ((k & 1) != 0 ? f.x : 1.0 - f.x) * ((k >> 1) != 0 ? f.y : 1.0 - f.y);
+      vec4 hc = channelHistoryPrev(dc).v[j];
+      if (!finite(hc) || !finite(vec4(channelMomentsPrev(dc).v[j], 0.0, 0.0))) {
+        continue;
+      }
+      history += hc.rgb * w;
+      histLength += hc.w * w;
+      moments += channelMomentsPrev(dc).v[j] * w;
+      weightSum += w;
+    }
+    if (weightSum <= 1.0e-3) {
+      ivec2 center = ivec2(floor(prev + 0.5));
+      for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+          ivec2 q = center + ivec2(x, y);
+          if (!inside(q)) {
+            continue;
+          }
+          uint j = pixelIndex(q);
+          if (!historyMatches(dc.c.gPrev.g[j], normal, expectedDepth)) {
+            continue;
+          }
+          vec4 hc = channelHistoryPrev(dc).v[j];
+          if (!finite(hc) || !finite(vec4(channelMomentsPrev(dc).v[j], 0.0, 0.0))) {
+            continue;
+          }
+          history += hc.rgb;
+          histLength += hc.w;
+          moments += channelMomentsPrev(dc).v[j];
+          weightSum += 1.0;
+        }
+      }
+    }
+  }
+  if (weightSum > 1.0e-3) {
+    history /= weightSum;
+    moments /= weightSum;
+    histLength = min(histLength / weightSum + 1.0, channelMaxHistory(g));
+  } else {
+    history = current.rgb;
+    moments = vec2(lum, lum * lum);
+    histLength = 1.0;
+  }
+  float alpha = max(kAlphaColor, 1.0 / histLength);
+  float alphaMoments = max(kAlphaMoments, 1.0 / histLength);
+  vec3 color = mix(history, current.rgb, alpha);
+  moments = mix(moments, vec2(lum, lum * lum), alphaMoments);
+  channelHistoryCur(dc).v[i] = vec4(color, histLength);
+  channelMomentsCur(dc).v[i] = moments;
+  channelPing(dc).v[i] = vec4(color, max(0.0, moments.y - moments.x * moments.x));
+}

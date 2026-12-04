@@ -1,0 +1,42 @@
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform Push {
+  FloatBuffer data;
+  FloatBuffer blockSums;
+  uint count;
+  uint pad;
+} pc;
+
+shared float sTotals[256];
+
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  uint base = gl_WorkGroupID.x * 1024u + t * 4u;
+  float v[4];
+  float running = 0.0;
+  for (uint k = 0u; k < 4u; ++k) {
+    uint idx = base + k;
+    running += idx < pc.count ? pc.data.f[idx] : 0.0;
+    v[k] = running;
+  }
+  sTotals[t] = running;
+  barrier();
+  for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+    float add = t >= offset ? sTotals[t - offset] : 0.0;
+    barrier();
+    sTotals[t] += add;
+    barrier();
+  }
+  float prefix = t > 0u ? sTotals[t - 1u] : 0.0;
+  for (uint k = 0u; k < 4u; ++k) {
+    uint idx = base + k;
+    if (idx < pc.count) {
+      pc.data.f[idx] = v[k] + prefix;
+    }
+  }
+  if (t == 255u) {
+    pc.blockSums.f[gl_WorkGroupID.x] = sTotals[255];
+  }
+}

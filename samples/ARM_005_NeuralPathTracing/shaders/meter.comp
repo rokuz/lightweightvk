@@ -1,0 +1,105 @@
+#include "exposure.glsl"
+
+layout(local_size_x = 256) in;
+
+shared vec2 sSum[256];
+
+const uint kZones = 64u;
+const uint kHistogramBins = 128u;
+shared uint sHistogram[kHistogramBins];
+const float kSlowestShutter = 1.0 / 30.0;
+const float kFastestShutter = 1.0 / 8000.0;
+const float kBaseIso = 100.0;
+const float kHistogramMinLog2 = -24.0;
+const float kHistogramMaxLog2 = 16.0;
+const float kHighlightPercentile = 0.98;
+const float kHighlightExposedValue = 1.77;
+const float kMaxHighlightStops = 1.5;
+
+float zoneValue(uvec2 zone, uvec2 size, float n) {
+  uvec2 lo = zone * size / kZones;
+  uvec2 hi = max((zone + 1u) * size / kZones, lo + 1u);
+  float sum = 0.0;
+  for (uint y = lo.y; y < hi.y; ++y) {
+    for (uint x = lo.x; x < hi.x; ++x) {
+      sum += max(luminance(pc.frame.f.accum.v[y * size.x + x].rgb / n), 0.0);
+    }
+  }
+  return sum / float((hi.x - lo.x) * (hi.y - lo.y));
+}
+
+uint histogramBin(float y) {
+  float t = (log2(max(y, 1.0e-30)) - kHistogramMinLog2) / (kHistogramMaxLog2 - kHistogramMinLog2);
+  return uint(clamp(t * float(kHistogramBins), 0.0, float(kHistogramBins - 1u)));
+}
+
+float highlightValue() {
+  float above = (1.0 - kHighlightPercentile) * float(kZones * kZones);
+  float seen = 0.0;
+  float width = (kHistogramMaxLog2 - kHistogramMinLog2) / float(kHistogramBins);
+  for (uint b = kHistogramBins; b > 0u; --b) {
+    float count = float(sHistogram[b - 1u]);
+    if (seen + count >= above && count > 0.0) {
+      float inside = clamp((above - seen) / count, 0.0, 1.0);
+      return exp2(kHistogramMinLog2 + (float(b) - inside) * width);
+    }
+    seen += count;
+  }
+  return exp2(kHistogramMinLog2);
+}
+
+float exposureProductRatio(float ratio) {
+  float product = ratio / ratioForIso(1.0) * pc.frame.f.shutter;
+  float shutter = clamp(product / kBaseIso, kFastestShutter, kSlowestShutter);
+  float iso = clamp(product / shutter, kMinIso, kMaxIso);
+  return shutter * iso / kSaturationExposure * kLensTransmission;
+}
+
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  uvec2 size = pc.frame.f.size;
+  float n = float(pc.frame.f.accumulated + 1u);
+  float current = pc.frame.f.cameraState.s.exposure;
+  bool clipped = current > 0.0;
+  bool average = pc.frame.f.meterMode != 0u;
+  for (uint b = t; b < kHistogramBins; b += 256u) {
+    sHistogram[b] = 0u;
+  }
+  barrier();
+  vec2 sum = vec2(0.0);
+  for (uint i = t; i < kZones * kZones; i += 256u) {
+    uvec2 zone = uvec2(i % kZones, i / kZones);
+    float y = zoneValue(zone, size, n);
+    atomicAdd(sHistogram[histogramBin(y)], 1u);
+    y = clipped ? min(y * current, 1.0) : y;
+    vec2 d = (vec2(zone) + 0.5) / float(kZones) - 0.5;
+    float w = average ? exp(-dot(d, d) / (2.0 * 0.25 * 0.25)) : 1.0;
+    sum += vec2(w * (average ? y : log(max(y, 1.0e-9))), w);
+  }
+  sSum[t] = sum;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (t < stride) {
+      sSum[t] += sSum[t + stride];
+    }
+    barrier();
+  }
+  if (t != 0u || pc.frame.f.mode != kModePathTraced || sSum[0].y <= 0.0) {
+    return;
+  }
+  float reading = average ? sSum[0].x / sSum[0].y : exp(sSum[0].x / sSum[0].y);
+  if (!(reading > 0.0)) {
+    return;
+  }
+  float ratio = clipped ? current * kMeterTarget / reading : kMeterTarget / reading;
+  if (!average) {
+    ratio = max(min(ratio, kHighlightExposedValue / highlightValue()), ratio * exp2(-kMaxHighlightStops));
+  }
+  float target = exposureProductRatio(ratio);
+  if (!clipped || pc.frame.f.accumulated > 0u) {
+    pc.frame.f.cameraState.s.exposure = target;
+    return;
+  }
+  float k = 1.0 - exp(-3.0 * pc.frame.f.deltaSeconds);
+  pc.frame.f.cameraState.s.exposure = exp(mix(log(current), log(target), k));
+}

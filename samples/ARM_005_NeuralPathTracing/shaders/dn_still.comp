@@ -1,0 +1,26 @@
+#include "denoise.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const float kStillMaxFrames = 64.0;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (!inside(p)) {
+    return;
+  }
+  DenoiseConstantsBuffer dc = pc.frame.f.denoise;
+  uint i = pixelIndex(p);
+  vec3 current = finiteOrZero(pc.frame.f.radiance.v[i].rgb);
+  float frames = 1.0;
+  vec3 result = current;
+  if (dc.c.historyValid != 0u && dc.c.cameraMoved == 0u) {
+    vec4 history = dc.c.stillPrev.v[i];
+    if (finite(history)) {
+      frames = min(history.w + 1.0, kStillMaxFrames);
+      result = mix(history.rgb, current, 1.0 / frames);
+    }
+  }
+  dc.c.stillCur.v[i] = vec4(result, frames);
+  pc.frame.f.radiance.v[i] = vec4(result, 0.0);
+}

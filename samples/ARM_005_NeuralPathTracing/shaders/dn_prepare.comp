@@ -1,0 +1,38 @@
+#include "denoise.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (!inside(p)) {
+    return;
+  }
+  DenoiseConstantsBuffer dc = pc.frame.f.denoise;
+  uint i = pixelIndex(p);
+  GSample g = dc.c.gCur.g[i];
+  vec3 radiance = finiteOrZero(pc.frame.f.radiance.v[i].rgb);
+  vec3 specular = finiteOrZero(dc.c.specular.v[i].rgb);
+  g.albedo = finite(g.albedo) ? g.albedo : vec3(1.0);
+  if (g.valid == 0u) {
+    dc.c.illumination.v[i] = vec4(radiance, -1.0);
+    dc.c.illuminationSpec.v[i] = vec4(specular, -1.0);
+    dc.c.filterData.f[i] = packFilterSample(0.0, 0u, 0u);
+    return;
+  }
+  float gradient = 0.0;
+  for (int k = 0; k < 4; ++k) {
+    ivec2 q = p + ivec2(k == 0 ? 1 : (k == 1 ? -1 : 0), k == 2 ? 1 : (k == 3 ? -1 : 0));
+    if (inside(q)) {
+      GSample n = dc.c.gCur.g[pixelIndex(q)];
+      if (n.valid != 0u) {
+        gradient = max(gradient, abs(n.depth - g.depth));
+      }
+    }
+  }
+  dc.c.gCur.g[i].depthGradient = gradient;
+  dc.c.filterData.f[i] = packFilterSample(g.depth, g.valid, g.shadingNormal);
+  vec3 illumination = finiteOrZero(radiance / demodulationAlbedo(g.albedo));
+  dc.c.illumination.v[i] = vec4(illumination, luminance(illumination));
+  vec3 specularIllumination = finiteOrZero(specular / demodulationAlbedo(specularAlbedoOf(g)));
+  dc.c.illuminationSpec.v[i] = vec4(specularIllumination, luminance(specularIllumination));
+}

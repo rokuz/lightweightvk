@@ -1,0 +1,39 @@
+#include "denoise.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (!inside(p)) {
+    return;
+  }
+  DenoiseConstantsBuffer dc = pc.frame.f.denoise;
+  uint i = pixelIndex(p);
+  FilterSample g = loadCenterFilterSample(dc, i);
+  vec4 h = channelHistoryCur(dc).v[i];
+  if (g.valid == 0u || h.w >= 4.0) {
+    channelPong(dc).v[i] = channelPing(dc).v[i];
+    return;
+  }
+  float phiNormal = channelPhiNormal(dc.c.gCur.g[i]);
+  vec2 moments = vec2(0.0);
+  float weightSum = 0.0;
+  float centerLum = luminance(h.rgb);
+  for (int y = -3; y <= 3; ++y) {
+    for (int x = -3; x <= 3; ++x) {
+      ivec2 q = p + ivec2(x, y);
+      if (!inside(q)) {
+        continue;
+      }
+      uint j = pixelIndex(q);
+      FilterSample n = loadFilterSample(dc, j);
+      float lum = channelIllumination(dc).v[j].w;
+      float w = edgeWeight(g, n, length(vec2(x, y)), 0.0, 0.0, 1.0, phiNormal);
+      moments += vec2(lum, lum * lum) * w;
+      weightSum += w;
+    }
+  }
+  moments /= max(weightSum, 1.0e-6);
+  float variance = max(0.0, moments.y - moments.x * moments.x) * 4.0 / max(h.w, 1.0);
+  channelPong(dc).v[i] = vec4(h.rgb, variance);
+}

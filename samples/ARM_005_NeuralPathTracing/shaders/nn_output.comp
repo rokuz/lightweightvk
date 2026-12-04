@@ -1,0 +1,22 @@
+#include "nn_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// back from the transferred space into the film, which then goes through the exposure and the upscaler as before
+void main() {
+  uvec2 xy = gl_GlobalInvocationID.xy;
+  if (xy.x >= pc.width || xy.y >= pc.height) {
+    return;
+  }
+  uint base = (xy.y * pc.rowStride + xy.x) * pc.outputStride;
+  float norm = puNorm();
+  vec3 y = vec3(float(pc.outputTensor.v[base]), float(pc.outputTensor.v[base + 1u]), float(pc.outputTensor.v[base + 2u]));
+  if (pc.quantized != 0u) {
+    NnShorts shorts = NnShorts(pc.outputTensor);
+    y = vec3(float(shorts.v[base]), float(shorts.v[base + 1u]), float(shorts.v[base + 2u])) * (1.0 / 16384.0);
+  }
+  y = clamp(y, vec3(0.0), vec3(1.0));
+  vec3 c = max(vec3(puInverse(y.r / norm), puInverse(y.g / norm), puInverse(y.b / norm)), vec3(0.0)) / pc.exposure.v[0];
+  uint pixel = xy.y * pc.width + xy.x;
+  pc.film.v[pixel] = vec4(c * float(pc.accumulated + 1u), pc.film.v[pixel].a);
+}

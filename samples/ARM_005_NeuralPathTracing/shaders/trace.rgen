@@ -1,0 +1,25 @@
+#include "wavefront.glsl"
+
+struct TracePayload {
+  vec2 bary;
+  uint triangle;
+  float t;
+};
+
+layout(location = 0) rayPayloadEXT TracePayload payload;
+
+void main() {
+  uint index = gl_LaunchIDEXT.x;
+  RayQueue rays = currentRays();
+  vec3 origin = rays.r[index].origin;
+  vec3 dir = rays.r[index].dir;
+  payload.t = -1.0;
+  traceRayBindless(pc.frame.f.tlas, gl_RayFlagsNoneEXT, 0xFFu, 0u, 1u, 0u, origin, 0.0, dir, 1.0e30, 0);
+  if (payload.t >= 0.0) {
+    uint slot = atomicAdd(pc.frame.f.counters.c.hits, 1u);
+    pc.frame.f.hits.h[slot] = HitRecord(payload.bary, payload.triangle, payload.t, index);
+  } else {
+    uint slot = atomicAdd(pc.frame.f.counters.c.misses, 1u);
+    pc.frame.f.misses.m[slot] = index;
+  }
+}

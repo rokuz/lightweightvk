@@ -1,0 +1,124 @@
+#include "restir_pt.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+bool previousPixelPt(vec3 p, out uvec2 prev) {
+  RestirConstantsBuffer rc = pc.frame.f.restir;
+  uvec2 size = pc.frame.f.size;
+  prev = uvec2(0u);
+  vec3 d = p - rc.c.prevCamPos.xyz;
+  float z = dot(d, rc.c.prevCamForward.xyz);
+  if (z <= 0.0) {
+    return false;
+  }
+  float tanY = rc.c.prevCamPos.w;
+  float aspect = rc.c.prevCamForward.w;
+  if (pc.frame.f.cameraModel == kCameraLens && pc.frame.f.cameraState.s.focalLength > 0.0) {
+    vec2 sz = vec2(size);
+    float x = sqrt(pc.frame.f.filmDiagonal * pc.frame.f.filmDiagonal / (1.0 + (sz.y / sz.x) * (sz.y / sz.x)));
+    tanY = 0.5 * x * sz.y / sz.x / pc.frame.f.cameraState.s.focalLength;
+  }
+  vec2 ndc = vec2(dot(d, rc.c.prevCamRight.xyz) / (z * tanY * aspect), -dot(d, rc.c.prevCamUp.xyz) / (z * tanY));
+  vec2 uv = ndc * 0.5 + 0.5;
+  if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) {
+    return false;
+  }
+  prev = min(uvec2(uv * vec2(size)), size - 1u);
+  return true;
+}
+
+const uint kMaxPathAge = 8u;
+
+void main() {
+  uvec2 xy = gl_GlobalInvocationID.xy;
+  uvec2 size = pc.frame.f.size;
+  if (any(greaterThanEqual(xy, size))) {
+    return;
+  }
+  uint pixel = xy.y * size.x + xy.x;
+  RestirConstantsBuffer rc = pc.frame.f.restir;
+  PrimarySurface ps = rc.c.surfaceCur.s[pixel];
+  PathRis ris = rc.c.ptRis.r[pixel];
+  PathReservoir canonical = emptyPathReservoir();
+  canonical.M = 1.0;
+  PathEval own;
+  if (ris.s.valid != 0u && ris.wSum > 0.0 && ris.target > 0.0 && evalPath(ps, ris.s, false, own)) {
+    canonical.s = ris.s;
+    canonical.p = own.target;
+    canonical.W = ris.wSum / own.target;
+  }
+  if (!validSurface(ps) || rc.c.ptTemporalReuse == 0u || rc.c.historyValid == 0u) {
+    rc.c.ptTemporal.r[pixel] = canonical;
+    return;
+  }
+  Surface s = surfaceAt(ps.triangle, ps.bary, ps.dir);
+  uvec2 prevXy = xy;
+  if (rc.c.cameraMoved != 0u && !previousPixelPt(s.p, prevXy)) {
+    rc.c.ptTemporal.r[pixel] = canonical;
+    return;
+  }
+  uint prevPixel = prevXy.y * size.x + prevXy.x;
+  PrimarySurface pps = rc.c.surfacePrev.s[prevPixel];
+  if (!validSurface(pps)) {
+    rc.c.ptTemporal.r[pixel] = canonical;
+    return;
+  }
+  Surface prev = surfaceAt(pps.triangle, pps.bary, pps.dir);
+  float depth = distance(s.p, pc.frame.f.camPos.xyz);
+  float prevDepth = distance(prev.p, rc.c.prevCamPos.xyz);
+  if (dot(s.nv, prev.nv) < 0.9 || abs(depth - prevDepth) > 0.1 * depth) {
+    rc.c.ptTemporal.r[pixel] = canonical;
+    return;
+  }
+  PathReservoir history = rc.c.ptFinalPrev.r[prevPixel];
+  if (history.pad >= kMaxPathAge) {
+    history = emptyPathReservoir();
+  }
+  float mc = canonical.M;
+  float mh = min(history.M, kTemporalHistory * mc);
+
+  float pcCanonical = canonical.p;
+  float shiftTarget[2];
+  float shiftJacobian[2];
+  uint shifts = rc.c.ptTemporalReuse != 0u ? 2u : 0u;
+  for (uint j = 0u; j < shifts; ++j) {
+    bool toHistory = j == 0u;
+    PrimarySurface src = toHistory ? ps : pps;
+    PrimarySurface dest = toHistory ? pps : ps;
+    PathSample x = toHistory ? canonical.s : history.s;
+    float weight = toHistory ? canonical.W : history.W;
+    float target = 0.0;
+    float jacobian = 0.0;
+    PathEval from;
+    PathEval e;
+    if (weight > 0.0 && reconnectionGeometry(src, x, from) && evalPath(dest, x, true, e)) {
+      jacobian = reconnectionJacobian(from, e);
+      target = jacobian > 0.0 ? e.target : 0.0;
+    }
+    shiftTarget[j] = target;
+    shiftJacobian[j] = jacobian;
+  }
+  float phCanonical = shiftTarget[0];
+  float jCanonical = shiftJacobian[0];
+  float phHistory = history.p;
+  float pcHistory = shiftTarget[1];
+  float jHistory = shiftJacobian[1];
+  float mCanonical = safeRatio(mc * pcCanonical, mc * pcCanonical + mh * phCanonical * jCanonical);
+  float hMapped = jHistory > 0.0 ? phHistory / jHistory : 0.0;
+  float mHistory = safeRatio(mh * hMapped, mh * hMapped + mc * pcHistory);
+  float wCanonical = mCanonical * pcCanonical * canonical.W;
+  float wHistory = mHistory * pcHistory * history.W * jHistory;
+  float wSum = wCanonical + wHistory;
+  Rng rng = makeRng(pixel, 5u);
+  PathReservoir r = canonical;
+  float chosen = pcCanonical;
+  if (wSum > 0.0 && rngNext(rng) * wSum < wHistory) {
+    r = history;
+    r.pad = history.pad + 1u;
+    chosen = pcHistory;
+  }
+  r.M = mc + mh;
+  r.p = chosen;
+  r.W = chosen > 0.0 ? wSum / chosen : 0.0;
+  rc.c.ptTemporal.r[pixel] = r;
+}

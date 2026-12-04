@@ -1,0 +1,61 @@
+#include "restir_di.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+  uvec2 xy = gl_GlobalInvocationID.xy;
+  uvec2 size = pc.frame.f.size;
+  if (any(greaterThanEqual(xy, size))) {
+    return;
+  }
+  uint pixel = xy.y * size.x + xy.x;
+  RestirConstantsBuffer rc = pc.frame.f.restir;
+  PrimarySurface ps = rc.c.surfaceCur.s[pixel];
+  Reservoir r = rc.c.finalCur.r[pixel];
+  if (!validSurface(ps)) {
+    return;
+  }
+  gConeLength = -2.0;
+  Surface s = surfaceAt(ps.triangle, ps.bary, ps.dir);
+  PixelSampler pxs = samplerForPixel(pixel);
+  vec4 lambda;
+  vec4 lambdaPdf;
+  pixelWavelengths(pxs, lambda, lambdaPdf);
+  Bsdf bsdf = materialBsdf(s.material, s.uv, lambda);
+  vec3 t;
+  vec3 b;
+  orthonormalBasis(s.ns, t, b);
+  vec3 wo = -ps.dir;
+  vec3 woLocal = vec3(dot(wo, t), dot(wo, b), dot(wo, s.ns));
+  vec4 contribution = vec4(0.0);
+  vec4 specular = vec4(0.0);
+  SkyStateBuffer sky = pc.frame.f.skyState;
+  if (pc.frame.f.skyModel != 0u && sky.s.sunVisible != 0u) {
+    Rng rng = makeRng(pixel, 4u);
+    vec3 wi = sampleSunCone(sky, vec2(rngNext(rng), rngNext(rng)));
+    vec3 wiLocal = vec3(dot(wi, t), dot(wi, b), dot(wi, s.ns));
+    if (facesLight(bsdf, wi, s.ng)) {
+      float pdf;
+      vec4 f = bsdfEval(bsdf, woLocal, wiLocal, pdf);
+      if (max(max(f.x, f.y), max(f.z, f.w)) > 0.0) {
+        float T = traceTransmittance(offsetRayOrigin(s.p, s.pError, s.ng, wi), wi, 1.0e30);
+        vec4 scale = abs(wiLocal.z) * sunSpectrum(sky, wi, lambda) * (T / sunConePdf());
+        contribution += f * scale;
+        specular += max(f - bsdfDiffusePart(bsdf, woLocal, wiLocal), vec4(0.0)) * scale;
+      }
+    }
+  }
+  LightEval le;
+  if (r.light != kLightNone && r.W > 0.0 && r.T > 0.0 && evalLight(r.light, r.data, s.p, le) && facesLight(bsdf, le.wi, s.ng)) {
+    vec3 wiLocal = vec3(dot(le.wi, t), dot(le.wi, b), dot(le.wi, s.ns));
+    float pdf;
+    vec4 f = bsdfEval(bsdf, woLocal, wiLocal, pdf);
+    vec4 emitted = (r.light >> 30u) == kLightTriangle ? emissionSpectrum(le.material, le.Le, lambda) : illuminant(le.Le, lambda);
+    vec4 scale = abs(wiLocal.z) * emitted * (le.G * r.T * r.W);
+    contribution += f * scale;
+    specular += max(f - bsdfDiffusePart(bsdf, woLocal, wiLocal), vec4(0.0)) * scale;
+  }
+  vec4 share = vec4(ps.weight / float(max(pc.pathPasses, 1u)));
+  addRadiance(pixel, filmRgb(share * (contribution - specular), lambda, lambdaPdf));
+  addRadianceSpecular(pixel, filmRgb(share * specular, lambda, lambdaPdf));
+}

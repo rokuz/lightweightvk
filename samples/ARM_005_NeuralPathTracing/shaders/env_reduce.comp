@@ -1,0 +1,30 @@
+#include "env.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform Push {
+  EnvPyramid pyramid;
+  uvec2 base;
+  uint level;
+  uint pad;
+} pc;
+
+void main() {
+  uvec2 d = envLevelDims(pc.base, pc.level);
+  uvec2 xy = gl_GlobalInvocationID.xy;
+  if (any(greaterThanEqual(xy, d))) {
+    return;
+  }
+  uvec2 cd = envLevelDims(pc.base, pc.level - 1u);
+  uint co = envLevelOffset(pc.base, pc.level - 1u);
+  vec2 sum = vec2(0.0);
+  for (uint y = 0u; y < 2u; ++y) {
+    for (uint x = 0u; x < 2u; ++x) {
+      uvec2 c = xy * 2u + uvec2(x, y);
+      if (c.x < cd.x && c.y < cd.y) {
+        sum += pc.pyramid.t[co + c.y * cd.x + c.x];
+      }
+    }
+  }
+  pc.pyramid.t[envLevelOffset(pc.base, pc.level) + xy.y * d.x + xy.x] = sum;
+}

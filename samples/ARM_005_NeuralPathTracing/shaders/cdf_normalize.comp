@@ -1,0 +1,19 @@
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform Push {
+  FloatBuffer data;
+  LightStatsBuffer stats;
+  uint count;
+  uint pad;
+} pc;
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= pc.count) {
+    return;
+  }
+  float total = pc.stats.s.totalPower;
+  pc.data.f[idx] = total > 0.0 ? (idx + 1u == pc.count ? 1.0 : pc.data.f[idx] / total) : 0.0;
+}
