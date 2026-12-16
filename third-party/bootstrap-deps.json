@@ -72,6 +72,14 @@
     }
 },
 {
+    "name": "miniaudio",
+    "source": {
+        "type": "git",
+        "url": "https://github.com/mackron/miniaudio.git",
+        "revision": "877ea4a7c2601c7b0f2a44e83dfac42e6470fea6"
+    }
+},
+{
     "name": "3D-Graphics-Rendering-Cookbook/data",
     "source": {
         "type": "sourcefile",

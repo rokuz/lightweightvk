@@ -217,6 +217,37 @@ if(LVK_WITH_TENSORS)
   ADD_DEMO("ARM_004_NeuralClouds" FALSE)
   ADD_DEMO("ARM_006_NeuralSkin" FALSE)
   ADD_DEMO("ARM_007_NeuralMotion" FALSE)
+  ADD_DEMO("DEMO_003_DawnOfNeuralRendering" FALSE)
+  file(GLOB DAWN_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/DawnOfNeuralRendering/*.h")
+  list(APPEND DAWN_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/ARM_005_NeuralPathTracing/BistroScene.cpp"
+       "${CMAKE_CURRENT_SOURCE_DIR}/ARM_005_NeuralPathTracing/PbrtLoader.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/ARM_005_NeuralPathTracing/Dlss.cpp")
+  ADD_DEMO_SOURCES("DEMO_003_DawnOfNeuralRendering" "${DAWN_SOURCES}")
+  if(ANDROID)
+    target_include_directories(lvk_android_native_DEMO_003_DawnOfNeuralRendering PRIVATE "${LVK_ROOT_DIR}/third-party/deps/src/miniaudio")
+  elseif(TARGET DEMO_003_DawnOfNeuralRendering)
+    target_include_directories(DEMO_003_DawnOfNeuralRendering PRIVATE "${LVK_ROOT_DIR}/third-party/deps/src/miniaudio")
+  endif()
+  set(DAWN_DLSS_DIR "${LVK_ROOT_DIR}/third-party/deps/src/dlss")
+  if(NOT ANDROID
+     AND TARGET DEMO_003_DawnOfNeuralRendering
+     AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64"
+     AND EXISTS "${DAWN_DLSS_DIR}/include/nvsdk_ngx_vk.h")
+    target_include_directories(DEMO_003_DawnOfNeuralRendering SYSTEM PRIVATE "${DAWN_DLSS_DIR}/include")
+    target_compile_definitions(DEMO_003_DawnOfNeuralRendering PRIVATE "LVK_NPT_WITH_DLSS=1")
+    if(WIN32)
+      set(DAWN_DLSS_LIB_DIR "${DAWN_DLSS_DIR}/lib/Windows_x86_64/x64")
+      target_link_libraries(DEMO_003_DawnOfNeuralRendering
+                            PRIVATE "$<IF:$<CONFIG:Debug>,${DAWN_DLSS_LIB_DIR}/nvsdk_ngx_d_dbg.lib,${DAWN_DLSS_LIB_DIR}/nvsdk_ngx_d.lib>")
+      set(DAWN_DLSS_RUNTIME "${DAWN_DLSS_DIR}/lib/Windows_x86_64/rel/nvngx_dlss.dll" "${DAWN_DLSS_DIR}/lib/Windows_x86_64/rel/nvngx_dlssd.dll")
+    else()
+      target_link_libraries(DEMO_003_DawnOfNeuralRendering PRIVATE "${DAWN_DLSS_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a" ${CMAKE_DL_LIBS})
+      set(DAWN_DLSS_RUNTIME "${DAWN_DLSS_DIR}/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16"
+                            "${DAWN_DLSS_DIR}/lib/Linux_x86_64/rel/libnvidia-ngx-dlssd.so.310.9.16")
+    endif()
+    add_custom_command(TARGET DEMO_003_DawnOfNeuralRendering POST_BUILD
+                       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${DAWN_DLSS_RUNTIME} "$<TARGET_FILE_DIR:DEMO_003_DawnOfNeuralRendering>"
+                       VERBATIM)
+  endif()
 endif()
 if((WIN32 OR UNIX AND NOT (APPLE)) OR LVK_WITH_SAMPLES_ANDROID)
   # Windows, Linux and Android
