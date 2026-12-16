@@ -4009,10 +4009,11 @@ void lvk::CommandBuffer::cmdUpdateTLAS(AccelStructHandle handle, BufferHandle in
 
   const VkAccelerationStructureBuildRangeInfoKHR* accelerationBuildStructureRangeInfos[] = {&as->buildRangeInfo};
 
-  const VkPipelineStageFlags2 readStages =
+  const VkPipelineStageFlags2 readStages = stripGraphicsStages(
       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-      (ctx_->has_EXT_mesh_shader_ ? VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT : 0) |
-      (ctx_->has_KHR_ray_tracing_pipeline_ ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0);
+          (ctx_->has_EXT_mesh_shader_ ? VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT : 0) |
+          (ctx_->has_KHR_ray_tracing_pipeline_ ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0),
+      isComputeOnlyQueue());
 
   {
     const VkBufferMemoryBarrier2 barriers[] = {
@@ -4094,10 +4095,11 @@ void lvk::CommandBuffer::cmdUpdateBLAS(const ldr::Span<AccelStructHandle>& handl
     ranges.push_back(&as->buildRangeInfo);
   }
 
-  const VkPipelineStageFlags2 readStages =
+  const VkPipelineStageFlags2 readStages = stripGraphicsStages(
       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-      (ctx_->has_EXT_mesh_shader_ ? VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT : 0) |
-      (ctx_->has_KHR_ray_tracing_pipeline_ ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0);
+          (ctx_->has_EXT_mesh_shader_ ? VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT : 0) |
+          (ctx_->has_KHR_ray_tracing_pipeline_ ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0),
+      isComputeOnlyQueue());
 
   {
     const VkMemoryBarrier2 barrier = {

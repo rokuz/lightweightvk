@@ -215,6 +215,7 @@ if(LVK_WITH_TENSORS)
   ADD_DEMO("ARM_002_NeuralOIT" FALSE)
   ADD_DEMO("ARM_003_NeuralGI" FALSE)
   ADD_DEMO("ARM_004_NeuralClouds" FALSE)
+  ADD_DEMO("ARM_006_NeuralSkin" FALSE)
 endif()
 if((WIN32 OR UNIX AND NOT (APPLE)) OR LVK_WITH_SAMPLES_ANDROID)
   # Windows, Linux and Android

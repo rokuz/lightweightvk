@@ -47,6 +47,38 @@
     }
 },
 {
+    "name": "neural/skin",
+    "source": {
+        "type": "sourcefile",
+        "url": "https://huggingface.co/rokuz7/lvk-skin-denoiser/resolve/main/models/skin_denoise.bin",
+        "sha1": "62d938a620c33911dc35a6aec9f67d195fa71233"
+    }
+},
+{
+    "name": "neural/skin",
+    "source": {
+        "type": "sourcefile",
+        "url": "https://huggingface.co/rokuz7/lvk-skin-denoiser/resolve/main/models/skin_denoise_q8.bin",
+        "sha1": "feaa6b33672ded7c574630ce1042c97a30997f00"
+    }
+},
+{
+    "name": "einar",
+    "source": {
+        "type": "archive",
+        "url": "https://github.com/rokuz/oss_assets/releases/download/einar/einar.zip",
+        "sha1": "fc0726986c22bc1b9cd9e0178b32e59fa4ef4dda"
+    }
+},
+{
+    "name": "skin",
+    "source": {
+        "type": "archive",
+        "url": "https://github.com/rokuz/oss_assets/releases/download/lpshead/lpshead.zip",
+        "sha1": "75e276da29547fac3a28dbca8a8956e525cdd024"
+    }
+},
+{
     "name": "CloudPackVDB",
     "source": {
         "type": "archive",
