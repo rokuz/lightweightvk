@@ -63,6 +63,46 @@
     }
 },
 {
+    "name": "neural/motion",
+    "source": {
+        "type": "sourcefile",
+        "url": "https://huggingface.co/rokuz7/lvk-neural-motion/resolve/main/models/motion.bin",
+        "sha1": "9cfb30c141ff411478f95d1984c658e1fad91830"
+    }
+},
+{
+    "name": "neural/motion",
+    "source": {
+        "type": "sourcefile",
+        "url": "https://huggingface.co/rokuz7/lvk-neural-motion/resolve/main/models/motion_glue.bin",
+        "sha1": "4b4f4e06fe4aa2acbaa6ad1a5b453792051f4efe"
+    }
+},
+{
+    "name": "neural/motion",
+    "source": {
+        "type": "sourcefile",
+        "url": "https://huggingface.co/rokuz7/lvk-neural-motion/resolve/main/models/motion_poses.bin",
+        "sha1": "b601a9423195e8e3509810927638ab7b35097613"
+    }
+},
+{
+    "name": "neural/motion",
+    "source": {
+        "type": "sourcefile",
+        "url": "https://huggingface.co/rokuz7/lvk-neural-motion/resolve/main/models/motion_scenario.bin",
+        "sha1": "612c4699ec2e01dc057a72ca991b055a86cb88d8"
+    }
+},
+{
+    "name": "neural/motion",
+    "source": {
+        "type": "sourcefile",
+        "url": "https://huggingface.co/rokuz7/lvk-neural-motion/resolve/main/models/motion_test.bin",
+        "sha1": "f950d05cc701f81863622e1aa06ef8aab9b5647d"
+    }
+},
+{
     "name": "einar",
     "source": {
         "type": "archive",
@@ -148,6 +188,14 @@
         "type": "sourcefile",
         "url": "https://github.com/PacktPublishing/3D-Graphics-Rendering-Cookbook/raw/master/data/immenstadter_horn_2k.hdr",
         "user-agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_10_5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/48.0.2564.116 Safari/537.36"
+    }
+},
+{
+    "name": "skybox_hdr",
+    "source": {
+        "type": "sourcefile",
+        "url": "https://github.com/rokuz/oss_assets/releases/download/immenstadter_horn/immenstadter_horn_8k.hdr",
+        "sha1": "ce5b8b591cdaeedf71130c5fdcac9f981d9cd0b2"
     }
 },
 {
